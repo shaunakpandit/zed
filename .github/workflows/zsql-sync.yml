@@ -1,0 +1,73 @@
+# Every Monday, merges the newest stable Zed release into zsql through a PR (sync/<tag>).
+# Zed cuts each release on its own branch with cherry-picks, so hunks that conflict take
+# upstream's side; the PR says so if that changed any of the fork's own edits. Keeps this
+# fork's .github, so the merge never changes workflow files. Conflicts left over (a file
+# deleted on one side) fail this run with the files listed, and GitHub emails you.
+name: zsql-sync
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: zsql
+          fetch-depth: 0
+      - name: Merge the newest stable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=https://github.com/zed-industries/zed
+          tag=$(git ls-remote --tags --refs "$upstream" 'v*' | awk -F/ '{print $3}' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          # The fork has no upstream tags; the release zsql is on is crates/zed's version.
+          old="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zed/Cargo.toml | head -1)"
+          git fetch --no-tags "$upstream" "refs/tags/$tag:refs/tags/$tag" "refs/tags/$old:refs/tags/$old"
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "zsql already contains $tag" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          branch="sync/$tag"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "$branch already has a PR open" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-commit -X theirs "$tag" || true
+          # Upstream's workflows need Zed's secrets and runners; keep ours.
+          git rm -rfq .github && git checkout HEAD -- .github
+          conflicts=$(git diff --name-only --diff-filter=U)
+          if [ -n "$conflicts" ]; then
+            { echo "Merging $tag into zsql conflicts in:"; echo '```'; echo "$conflicts"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # Re-adds the fork's own crates if taking upstream's Cargo.lock hunks dropped them.
+          cargo metadata --format-version 1 > /dev/null
+          git add Cargo.lock
+          git commit -m "Merge Zed $tag"
+
+          # The fork's own edits to upstream files, as changed lines only.
+          fork_edits() { git diff -U0 "$1" "$2" -- . ':!.github' ':!Cargo.lock' | grep -E '^[-+]' | grep -vE '^(---|\+\+\+) '; }
+          note="The fork's own edits to upstream files are unchanged by this merge."
+          if [ "$(fork_edits "$old" zsql)" != "$(fork_edits "$tag" HEAD)" ]; then
+            note="**Check this merge:** conflicting hunks took upstream's side and changed the fork's own edits. Compare \`git diff $old zsql\` with \`git diff $tag $branch\`."
+          fi
+          git push origin "$branch"
+          gh pr create --base zsql --head "$branch" --title "Merge Zed $tag" \
+            --body "Merges Zed's $tag release into zsql. Release notes: $upstream/releases/tag/$tag
+
+          $note"
+          # PRs opened with the Actions token don't trigger workflows, so start CI on the branch.
+          gh workflow run zsql.yml --ref "$branch"
