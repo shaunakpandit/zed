@@ -24,6 +24,29 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    # Real servers for database_client's tests (they skip without the ZSQL_TEST_* variables).
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: shop
+          MYSQL_USER: zsql
+          MYSQL_PASSWORD: zsqlpw
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-retries 20
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: zsql
+          POSTGRES_PASSWORD: zsqlpw
+          POSTGRES_DB: shop
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U zsql" --health-interval 5s --health-retries 20
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 20
     steps:
       - name: Free disk for Zed's target directory
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -31,6 +54,10 @@ jobs:
       - run: script/linux
       - uses: Swatinem/rust-cache@v2
       - name: database_client tests
+        env:
+          ZSQL_TEST_MYSQL: zsql:zsqlpw@tcp(127.0.0.1:3306)/shop
+          ZSQL_TEST_POSTGRES: host=127.0.0.1 port=5432 user=zsql password=zsqlpw dbname=shop sslmode=disable
+          ZSQL_TEST_REDIS: redis://127.0.0.1:6379/0
         run: |
           if [ -d crates/database_client ]; then cargo test -p database_client; fi
       - run: cargo build -p zed
