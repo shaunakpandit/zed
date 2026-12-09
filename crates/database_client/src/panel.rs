@@ -6,7 +6,7 @@ use std::{
 
 use gpui::{
     AbsoluteLength, Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Pixels, Render, SharedString, Subscription, Task, Window, px,
+    Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
 use lsp::LanguageServerName;
@@ -250,7 +250,7 @@ impl DatabasePanel {
             // The statement's error arrives next and finishes the run as cancelled.
             Some(canceller) => {
                 *cancel_requested = true;
-                canceller.cancel();
+                Tokio::spawn_result(cx, canceller.clone().cancel()).detach_and_log_err(cx);
             }
             // Still connecting: dropping the task abandons the connection attempt.
             None => {

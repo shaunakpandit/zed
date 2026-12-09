@@ -24,7 +24,13 @@ project.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+sqlx = { workspace = true, features = [
+    "mysql",
+    "postgres",
+    "runtime-tokio",
+    "sqlite",
+    "tls-rustls-ring-native-roots",
+] }
 ui.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true

@@ -2,6 +2,7 @@
 
 mod connections;
 mod driver;
+mod dsn;
 mod panel;
 mod statement;
 mod status;

@@ -4,11 +4,17 @@ use anyhow::{Result, bail};
 use futures::{StreamExt as _, stream::BoxStream};
 use gpui::SharedString;
 use sqlx::{
-    Column as _, ConnectOptions as _, Either, Row, TypeInfo as _, ValueRef as _,
+    Column as _, ConnectOptions as _, Connection as _, Database, Decode, Either, Row,
+    TypeInfo as _, ValueRef as _,
+    mysql::{MySql, MySqlConnectOptions, MySqlConnection, MySqlQueryResult},
+    postgres::{PgConnectOptions, PgConnection, PgQueryResult, Postgres},
     sqlite::{SqliteConnectOptions, SqliteConnection, SqliteQueryResult, SqliteRow},
 };
 
-use crate::connections::{Connection, Engine};
+use crate::{
+    connections::{Connection, Engine},
+    dsn,
+};
 
 /// Results past this many rows are dropped, and the result says it was truncated.
 pub const ROW_LIMIT: usize = 10_000;
@@ -35,12 +41,24 @@ pub enum Outcome {
 /// An open connection, kept between runs so session state (attached databases, settings) lasts.
 pub enum Session {
     Sqlite(SqliteConnection),
+    MySql(MySqlConnection),
+    Postgres(PgConnection),
 }
 
 /// Stops the statement a session is running, on the server side.
 #[derive(Clone)]
 pub enum Canceller {
     Sqlite(SqliteInterrupt),
+    /// `KILL QUERY` from a second connection.
+    MySql {
+        options: MySqlConnectOptions,
+        connection_id: u64,
+    },
+    /// `pg_cancel_backend` from a second connection.
+    Postgres {
+        options: PgConnectOptions,
+        backend_pid: i32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -52,12 +70,33 @@ unsafe impl Send for SqliteInterrupt {}
 unsafe impl Sync for SqliteInterrupt {}
 
 impl Canceller {
-    pub fn cancel(&self) {
+    pub async fn cancel(self) -> Result<()> {
         match self {
             Canceller::Sqlite(handle) => unsafe {
                 libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr())
             },
+            Canceller::MySql {
+                options,
+                connection_id,
+            } => {
+                let mut connection = options.connect().await?;
+                let kill = format!("KILL QUERY {connection_id}");
+                sqlx::query(&kill).execute(&mut connection).await?;
+                connection.close().await?;
+            }
+            Canceller::Postgres {
+                options,
+                backend_pid,
+            } => {
+                let mut connection = options.connect().await?;
+                sqlx::query("select pg_cancel_backend($1)")
+                    .bind(backend_pid)
+                    .execute(&mut connection)
+                    .await?;
+                connection.close().await?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -77,6 +116,34 @@ impl Session {
                     Canceller::Sqlite(SqliteInterrupt(handle)),
                 ))
             }
+            Engine::MySql => {
+                let options = dsn::mysql(&connection.data_source_name)?;
+                let mut connection = options.connect().await?;
+                let (connection_id,): (u64,) = sqlx::query_as("select connection_id()")
+                    .fetch_one(&mut connection)
+                    .await?;
+                Ok((
+                    Session::MySql(connection),
+                    Canceller::MySql {
+                        options,
+                        connection_id,
+                    },
+                ))
+            }
+            Engine::Postgres => {
+                let options = dsn::postgres(&connection.data_source_name)?;
+                let mut connection = options.connect().await?;
+                let (backend_pid,): (i32,) = sqlx::query_as("select pg_backend_pid()")
+                    .fetch_one(&mut connection)
+                    .await?;
+                Ok((
+                    Session::Postgres(connection),
+                    Canceller::Postgres {
+                        options,
+                        backend_pid,
+                    },
+                ))
+            }
             engine => bail!("{} connections aren't supported yet", engine.label()),
         }
     }
@@ -88,6 +155,22 @@ impl Session {
                     sqlx::raw_sql(sql).fetch_many(&mut *connection),
                     SqliteQueryResult::rows_affected,
                     sqlite_cell,
+                )
+                .await
+            }
+            Session::MySql(connection) => {
+                collect(
+                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    MySqlQueryResult::rows_affected,
+                    text_cell::<MySql>,
+                )
+                .await
+            }
+            Session::Postgres(connection) => {
+                collect(
+                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    PgQueryResult::rows_affected,
+                    text_cell::<Postgres>,
                 )
                 .await
             }
@@ -142,6 +225,21 @@ async fn collect<Q, R: Row>(
         Some(set) => Outcome::Rows(set),
         None => Outcome::Affected(affected),
     })
+}
+
+/// MySQL and PostgreSQL send results of plain (unprepared) queries as text, whatever the
+/// column type; binary columns come out as the server's text form (PostgreSQL's `\\x...` hex).
+fn text_cell<DB: Database>(row: &DB::Row, index: usize) -> Option<SharedString>
+where
+    usize: sqlx::ColumnIndex<DB::Row>,
+    String: for<'r> Decode<'r, DB>,
+{
+    let value = row.try_get_raw(index).ok()?;
+    if value.is_null() {
+        return None;
+    }
+    let text = <String as Decode<DB>>::decode(value).unwrap_or_else(|error| format!("<{error}>"));
+    Some(text.into())
 }
 
 fn sqlite_cell(row: &SqliteRow, index: usize) -> Option<SharedString> {
@@ -240,7 +338,7 @@ mod tests {
         let started = Instant::now();
         let cancel = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            canceller.cancel();
+            canceller.cancel().await.unwrap();
         });
         let error = session.execute(endless).await.err().unwrap();
         cancel.await.unwrap();
@@ -255,5 +353,93 @@ mod tests {
             rows(session.execute("select 1").await.unwrap()).rows[0][0].as_deref(),
             Some("1")
         ));
+    }
+
+    /// A real server from `var`, as an sqls connection string; the test is skipped without it.
+    fn server(var: &str, driver: Engine) -> Option<Connection> {
+        let Ok(data_source_name) = std::env::var(var) else {
+            eprintln!("skipped: set {var} to run against a real server");
+            return None;
+        };
+        Some(Connection {
+            alias: "test".into(),
+            driver,
+            data_source_name,
+        })
+    }
+
+    async fn server_suite(connection: Connection, endless: &str) {
+        let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        session
+            .execute("drop table if exists zsql_test")
+            .await
+            .unwrap();
+        let outcome = session
+            .execute("create table zsql_test (id int, title varchar(20), score real); insert into zsql_test values (1, 'groceries', 2.5), (2, null, null)")
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Affected(2)));
+
+        let set = rows(
+            session
+                .execute("select * from zsql_test order by id")
+                .await
+                .unwrap(),
+        );
+        let names: Vec<_> = set.columns.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(names, ["id", "title", "score"]);
+        let first: Vec<_> = set.rows[0].iter().map(|c| c.as_deref()).collect();
+        assert_eq!(first, [Some("1"), Some("groceries"), Some("2.5")]);
+        assert_eq!(set.rows[1][1..], [None, None]);
+
+        let error = session
+            .execute("select * from zsql_missing")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("zsql_missing"), "{error}");
+
+        let started = Instant::now();
+        let cancel = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            canceller.cancel().await.unwrap();
+        });
+        // Some statements end normally when killed (MySQL's SLEEP and BENCHMARK); the panel shows
+        // any run you cancelled as cancelled, so what matters here is that it stopped promptly.
+        let result = session.execute(endless).await;
+        cancel.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        eprintln!(
+            "cancelled after {:?}: {:?}",
+            started.elapsed(),
+            result.err()
+        );
+        assert!(matches!(
+            rows(session.execute("select 1").await.unwrap()).rows[0][0].as_deref(),
+            Some("1")
+        ));
+        session.execute("drop table zsql_test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_server() {
+        if let Some(connection) = server("ZSQL_TEST_MYSQL", Engine::MySql) {
+            server_suite(
+                connection,
+                "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_server() {
+        if let Some(connection) = server("ZSQL_TEST_POSTGRES", Engine::Postgres) {
+            server_suite(connection, "select pg_sleep(60)").await;
+        }
     }
 }
