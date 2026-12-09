@@ -8,9 +8,9 @@ use std::{
 use credentials_provider::CredentialsProvider;
 use db::kvp::KeyValueStore;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window,
-    px,
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task,
+    TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
 use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
@@ -49,6 +49,10 @@ pub struct DatabasePanel {
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
+    /// The result cell last clicked (and copied), as (row, column).
+    selected: Option<(usize, usize)>,
+    /// What the last action on the result did, shown after its summary.
+    notice: Option<(SharedString, Color)>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
     /// The schema explorer's tables for each expanded connection.
@@ -126,6 +130,8 @@ impl DatabasePanel {
             table: cx.new(|cx| TableInteractionState::new(cx)),
             column_widths: cx
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
+            selected: None,
+            notice: None,
             form: None,
             explorer: HashMap::default(),
             expanded_tables: HashSet::default(),
@@ -434,6 +440,8 @@ impl DatabasePanel {
         if self.is_running() {
             return;
         }
+        self.selected = None;
+        self.notice = None;
         let last_of_kind = if redis {
             &self.last_redis
         } else {
@@ -955,6 +963,11 @@ impl DatabasePanel {
                 .gap_2()
                 .child(Label::new(run.connection.clone()).size(LabelSize::Small))
                 .child(Label::new(text).size(LabelSize::Small).color(color))
+                .children(self.notice.as_ref().map(|(notice, color)| {
+                    Label::new(notice.clone())
+                        .size(LabelSize::Small)
+                        .color(*color)
+                }))
         };
         match &run.state {
             RunState::Running { .. } => v_flex()
@@ -1061,23 +1074,53 @@ impl DatabasePanel {
             .uniform_list(
                 "query-results",
                 set.rows.len(),
-                cx.processor(|this, range: Range<usize>, _window, _cx| this.render_rows(range)),
+                cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
             )
             .into_any_element()
     }
 
-    fn render_rows(&self, range: Range<usize>) -> Vec<UncheckedTableRow<AnyElement>> {
-        let Some(QueryRun {
-            state:
-                RunState::Finished {
-                    result: Ok(Outcome::Rows(set)),
-                    ..
-                },
-            ..
-        }) = &self.run
-        else {
+    fn result_set(&self) -> Option<&ResultSet> {
+        match &self.run {
+            Some(QueryRun {
+                state:
+                    RunState::Finished {
+                        result: Ok(Outcome::Rows(set)),
+                        ..
+                    },
+                ..
+            }) => Some(set),
+            _ => None,
+        }
+    }
+
+    /// Selects a result cell and copies its text (`NULL` for SQL NULL).
+    fn select_cell(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.result_set() else { return };
+        let (Some(cell), Some(name)) = (
+            set.rows.get(row).and_then(|cells| cells.get(column)),
+            set.columns.get(column).map(|column| column.name.clone()),
+        ) else {
+            return;
+        };
+        let text = cell.as_deref().unwrap_or("NULL").to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.selected = Some((row, column));
+        self.notice = Some((
+            format!("· copied {name} of row {}", row + 1).into(),
+            Color::Muted,
+        ));
+        cx.notify();
+    }
+
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<UncheckedTableRow<AnyElement>> {
+        let Some(set) = self.result_set() else {
             return Vec::new();
         };
+        let columns = set.columns.len();
         range
             .filter_map(|index| {
                 let row = set.rows.get(index)?;
@@ -1088,8 +1131,21 @@ impl DatabasePanel {
                         .color(Color::Muted)
                         .into_any_element(),
                 );
-                cells.extend(row.iter().map(|cell| {
+                cells.extend(row.iter().enumerate().map(|(column, cell)| {
+                    let selected = self.selected == Some((index, column));
                     div()
+                        .id(("cell", index * columns + column))
+                        .w_full()
+                        .px_0p5()
+                        .rounded_xs()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .when(selected, |cell| {
+                            cell.bg(cx.theme().colors().element_selected)
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.select_cell(index, column, cx)),
+                        )
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
