@@ -1,0 +1,632 @@
+use std::{
+    collections::HashMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AbsoluteLength, Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Pixels, Render, SharedString, Subscription, Task, Window, px,
+};
+use gpui_tokio::Tokio;
+use lsp::LanguageServerName;
+use project::project_settings::ProjectSettings;
+use settings::{Settings, SettingsStore};
+use ui::{
+    ColumnWidthConfig, CommonAnimationExt as _, KeyBinding, ListItem, ResizableColumnsState, Table,
+    TableInteractionState, TableResizeBehavior, UncheckedTableRow, prelude::*,
+};
+use workspace::dock::{DockPosition, Panel, PanelEvent};
+
+use crate::{
+    Cancel, Run, ToggleFocus,
+    connections::{self, Connection},
+    driver::{Canceller, Outcome, ResultSet, Session},
+};
+
+/// The zsql extension's language server, whose settings hold the saved connections.
+const ZSQL: LanguageServerName = LanguageServerName::new_static("zsql");
+
+pub struct DatabasePanel {
+    focus_handle: FocusHandle,
+    position: DockPosition,
+    connections: Vec<Result<Connection, String>>,
+    /// The alias queries run against.
+    active: Option<SharedString>,
+    /// Open sessions by alias, with the settings they were opened from. A session is taken out
+    /// while it runs a statement and put back when the statement ends.
+    sessions: HashMap<SharedString, (Connection, Session, Canceller)>,
+    pub(crate) run: Option<QueryRun>,
+    table: Entity<TableInteractionState>,
+    column_widths: Entity<ResizableColumnsState>,
+    _settings: Subscription,
+}
+
+pub(crate) struct QueryRun {
+    pub(crate) connection: SharedString,
+    sql: SharedString,
+    pub(crate) started: Instant,
+    pub(crate) state: RunState,
+}
+
+pub(crate) enum RunState {
+    Running {
+        /// `None` while connecting; cancelling then drops the task instead.
+        canceller: Option<Canceller>,
+        cancel_requested: bool,
+        _task: Task<()>,
+        _ticker: Task<()>,
+    },
+    Finished {
+        elapsed: Duration,
+        result: Result<Outcome, String>,
+    },
+    Cancelled {
+        elapsed: Duration,
+    },
+}
+
+impl DatabasePanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            focus_handle: cx.focus_handle(),
+            position: DockPosition::Bottom,
+            connections: Vec::new(),
+            active: None,
+            sessions: HashMap::default(),
+            run: None,
+            table: cx.new(|cx| TableInteractionState::new(cx)),
+            column_widths: cx
+                .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
+            _settings: cx.observe_global::<SettingsStore>(|this, cx| {
+                this.reload_connections(cx);
+                cx.notify();
+            }),
+        };
+        this.reload_connections(cx);
+        this
+    }
+
+    fn reload_connections(&mut self, cx: &App) {
+        let lsp = &ProjectSettings::get_global(cx).lsp;
+        self.connections =
+            connections::parse(lsp.get(&ZSQL).and_then(|zsql| zsql.settings.as_ref()));
+        let valid: Vec<&Connection> = self.connections.iter().flatten().collect();
+        // Drop sessions whose connection was removed or edited.
+        self.sessions
+            .retain(|_, (opened, _, _)| valid.iter().any(|connection| *connection == opened));
+        if !valid
+            .iter()
+            .any(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+        {
+            self.active = valid
+                .first()
+                .map(|connection| connection.alias.clone().into());
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.run,
+            Some(QueryRun {
+                state: RunState::Running { .. },
+                ..
+            })
+        )
+    }
+
+    pub fn run(&mut self, sql: String, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let Some(connection) = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+            .cloned()
+        else {
+            return;
+        };
+        let alias: SharedString = connection.alias.clone().into();
+        let open = self.sessions.remove(&alias);
+        let canceller = open.as_ref().map(|(_, _, canceller)| canceller.clone());
+
+        let task = cx.spawn({
+            let alias = alias.clone();
+            let sql = sql.clone();
+            async move |this, cx| {
+                let (session, canceller) = match open {
+                    Some((_, session, canceller)) => (session, canceller),
+                    None => {
+                        let connect = Tokio::spawn_result(cx, {
+                            let connection = connection.clone();
+                            async move { Session::connect(&connection).await }
+                        });
+                        match connect.await {
+                            Ok(opened) => {
+                                let canceller = opened.1.clone();
+                                this.update(cx, |this, _| this.connected(canceller)).ok();
+                                opened
+                            }
+                            Err(error) => {
+                                this.update(cx, |this, cx| this.finish(Err(error.to_string()), cx))
+                                    .ok();
+                                return;
+                            }
+                        }
+                    }
+                };
+                let execute = Tokio::spawn_result(cx, async move {
+                    let mut session = session;
+                    let result = session.execute(&sql).await;
+                    Ok((session, result))
+                });
+                let result = match execute.await {
+                    Ok((session, result)) => {
+                        this.update(cx, |this, _| {
+                            this.sessions
+                                .insert(alias, (connection, session, canceller));
+                        })
+                        .ok();
+                        result.map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                this.update(cx, |this, cx| this.finish(result, cx)).ok();
+            }
+        });
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.run = Some(QueryRun {
+            connection: alias,
+            sql: sql.trim().to_string().into(),
+            started: Instant::now(),
+            state: RunState::Running {
+                canceller,
+                cancel_requested: false,
+                _task: task,
+                _ticker: ticker,
+            },
+        });
+        cx.notify();
+    }
+
+    fn connected(&mut self, connected: Canceller) {
+        if let Some(QueryRun {
+            state: RunState::Running { canceller, .. },
+            ..
+        }) = &mut self.run
+        {
+            *canceller = Some(connected);
+        }
+    }
+
+    fn finish(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.run else { return };
+        let RunState::Running {
+            cancel_requested, ..
+        } = run.state
+        else {
+            return;
+        };
+        let elapsed = run.started.elapsed();
+        run.state = if cancel_requested {
+            RunState::Cancelled { elapsed }
+        } else {
+            if let Ok(Outcome::Rows(set)) = &result {
+                self.column_widths.update(cx, |widths, _| {
+                    *widths = ResizableColumnsState::new(
+                        set.columns.len() + 1,
+                        column_widths(set),
+                        vec![TableResizeBehavior::Resizable; set.columns.len() + 1],
+                    );
+                });
+            }
+            RunState::Finished { elapsed, result }
+        };
+        cx.notify();
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.run else { return };
+        let RunState::Running {
+            canceller,
+            cancel_requested,
+            ..
+        } = &mut run.state
+        else {
+            return;
+        };
+        match canceller {
+            // The statement's error arrives next and finishes the run as cancelled.
+            Some(canceller) => {
+                *cancel_requested = true;
+                canceller.cancel();
+            }
+            // Still connecting: dropping the task abandons the connection attempt.
+            None => {
+                run.state = RunState::Cancelled {
+                    elapsed: run.started.elapsed(),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w(px(200.))
+            .h_full()
+            .p_1()
+            .border_r_1()
+            .border_color(cx.theme().colors().border_variant)
+            .children(
+                self.connections
+                    .iter()
+                    .enumerate()
+                    .map(|(index, connection)| match connection {
+                        Ok(connection) => {
+                            let alias: SharedString = connection.alias.clone().into();
+                            ListItem::new(("connection", index))
+                                .toggle_state(self.active.as_ref() == Some(&alias))
+                                .start_slot(Icon::new(IconName::DatabaseZap).color(Color::Muted))
+                                .child(
+                                    h_flex().gap_2().child(Label::new(alias.clone())).child(
+                                        Label::new(connection.driver.label())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active = Some(alias.clone());
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }
+                        Err(error) => ListItem::new(("connection", index))
+                            .start_slot(Icon::new(IconName::Warning).color(Color::Error))
+                            .child(
+                                Label::new(error.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Error),
+                            )
+                            .tooltip(ui::Tooltip::text(error.clone()))
+                            .into_any_element(),
+                    }),
+            )
+    }
+
+    fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(run) = &self.run else {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Label::new("Run the statement under the cursor of a .sql file with")
+                                .color(Color::Muted),
+                        )
+                        .children(run_keystrokes(cx)),
+                )
+                .into_any_element();
+        };
+        let summary = |text: String, color: Color| {
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .child(Label::new(run.connection.clone()).size(LabelSize::Small))
+                .child(Label::new(text).size(LabelSize::Small).color(color))
+        };
+        match &run.state {
+            RunState::Running { .. } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("running · {:.1}s", run.started.elapsed().as_secs_f32()),
+                    Color::Muted,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Cancelled { elapsed } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("cancelled after {:.1}s", elapsed.as_secs_f32()),
+                    Color::Warning,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Err(error),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("failed · {}", duration(*elapsed)),
+                    Color::Error,
+                ))
+                .child(
+                    div()
+                        .px_2()
+                        .child(Label::new(error.clone()).color(Color::Error)),
+                )
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Ok(Outcome::Affected(rows)),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("{rows} rows affected · {}", duration(*elapsed)),
+                    Color::Muted,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Ok(Outcome::Rows(set)),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!(
+                        "{} rows{} · {}",
+                        set.rows.len(),
+                        if set.truncated {
+                            " (first rows only)"
+                        } else {
+                            ""
+                        },
+                        duration(*elapsed)
+                    ),
+                    Color::Muted,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_grid(set, window, cx)),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn render_grid(
+        &self,
+        set: &ResultSet,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cols = set.columns.len() + 1;
+        let mut header: Vec<AnyElement> = vec![div().into_any_element()];
+        header.extend(set.columns.iter().map(|column| {
+            h_flex()
+                .gap_1()
+                .child(Label::new(column.name.clone()).size(LabelSize::Small))
+                .child(
+                    Label::new(column.type_name.clone())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element()
+        }));
+        Table::new(cols)
+            .interactable(&self.table)
+            .width_config(ColumnWidthConfig::Resizable(self.column_widths.clone()))
+            .header(header)
+            .pin_cols(1)
+            .striped()
+            .uniform_list(
+                "query-results",
+                set.rows.len(),
+                cx.processor(|this, range: Range<usize>, _window, _cx| this.render_rows(range)),
+            )
+            .into_any_element()
+    }
+
+    fn render_rows(&self, range: Range<usize>) -> Vec<UncheckedTableRow<AnyElement>> {
+        let Some(QueryRun {
+            state:
+                RunState::Finished {
+                    result: Ok(Outcome::Rows(set)),
+                    ..
+                },
+            ..
+        }) = &self.run
+        else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|index| {
+                let row = set.rows.get(index)?;
+                let mut cells = Vec::with_capacity(row.len() + 1);
+                cells.push(
+                    Label::new((index + 1).to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .into_any_element(),
+                );
+                cells.extend(row.iter().map(|cell| {
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(match cell {
+                            Some(text) => Label::new(text.clone()).size(LabelSize::Small),
+                            None => Label::new("NULL")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .italic(),
+                        })
+                        .into_any_element()
+                }));
+                Some(cells)
+            })
+            .collect()
+    }
+}
+
+/// Widths from the header and the first rows: about 7px per character, between 60px and 400px.
+fn column_widths(set: &ResultSet) -> Vec<AbsoluteLength> {
+    let row_number = AbsoluteLength::Pixels(px(16. + 7. * set.rows.len().to_string().len() as f32));
+    let mut widths = vec![row_number];
+    widths.extend(set.columns.iter().enumerate().map(|(index, column)| {
+        let longest = set
+            .rows
+            .iter()
+            .take(100)
+            .map(|row| row[index].as_ref().map_or(4, |text| text.chars().count()))
+            .chain([column.name.chars().count() + column.type_name.chars().count() + 1])
+            .max()
+            .unwrap_or(4);
+        AbsoluteLength::Pixels(px((24. + 7. * longest as f32).clamp(60., 400.)))
+    }));
+    widths
+}
+
+/// The Run binding lives in the `.sql` editor's context, so `KeyBinding::for_action` from the panel
+/// finds nothing; show the most recently defined binding's keys instead.
+fn run_keystrokes(cx: &App) -> Option<KeyBinding> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let binding = keymap.bindings_for_action(&Run).last()?;
+    Some(KeyBinding::from_keystrokes(
+        binding.keystrokes().into(),
+        false,
+    ))
+}
+
+fn duration(elapsed: Duration) -> String {
+    if elapsed < Duration::from_secs(1) {
+        format!("{} ms", elapsed.as_millis())
+    } else {
+        format!("{:.2} s", elapsed.as_secs_f32())
+    }
+}
+
+fn sql_preview(sql: &SharedString, cx: &App) -> impl IntoElement {
+    div().px_2().child(
+        Label::new(sql.clone())
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .buffer_font(cx),
+    )
+}
+
+impl Render for DatabasePanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.connections.is_empty() {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("No connections"))
+                .child(
+                    Label::new("Add them under lsp.zsql.settings.connections in your settings.")
+                        .color(Color::Muted),
+                )
+                .child(
+                    Button::new("open-settings", "Open Settings").on_click(|_, window, cx| {
+                        window.dispatch_action(zed_actions::OpenSettingsFile.boxed_clone(), cx)
+                    }),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .size_full()
+                .items_start()
+                .child(self.render_connections(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_results(window, cx)),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .id("database-panel")
+            .key_context("DatabasePanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
+            .size_full()
+            .child(body)
+    }
+}
+
+impl Focusable for DatabasePanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for DatabasePanel {}
+
+impl Panel for DatabasePanel {
+    fn persistent_name() -> &'static str {
+        "DatabasePanel"
+    }
+
+    fn panel_key() -> &'static str {
+        "DatabasePanel"
+    }
+
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        self.position
+    }
+
+    fn position_is_valid(&self, _position: DockPosition) -> bool {
+        true
+    }
+
+    fn set_position(
+        &mut self,
+        position: DockPosition,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.position = position;
+        cx.notify();
+    }
+
+    fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+        px(320.)
+    }
+
+    fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+        Some(IconName::DatabaseZap)
+    }
+
+    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+        Some("Database Panel")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        ToggleFocus.boxed_clone()
+    }
+
+    /// Upstream panels use 0–7; a wide gap keeps a future upstream panel from colliding.
+    fn activation_priority(&self) -> u32 {
+        100
+    }
+}
+
+pub(crate) fn spinner() -> Icon {
+    Icon::new(IconName::LoadCircle)
+        .size(IconSize::Small)
+        .color(Color::Accent)
+        .with_rotate_animation(2)
+}

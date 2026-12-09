@@ -4614,12 +4614,20 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 name = "database_client"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "editor",
+ "futures 0.3.34",
  "gpui",
+ "gpui_tokio",
+ "libsqlite3-sys",
  "lsp",
  "project",
  "serde",
  "serde_json",
  "settings",
+ "sqlx",
+ "tempfile",
+ "tokio",
  "ui",
  "workspace",
  "zed_actions",
