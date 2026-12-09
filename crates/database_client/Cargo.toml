@@ -14,7 +14,9 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+credentials_provider.workspace = true
 editor.workspace = true
+fs.workspace = true
 futures.workspace = true
 fuzzy.workspace = true
 gpui.workspace = true
@@ -36,8 +38,11 @@ sqlx = { workspace = true, features = [
     "tls-rustls-ring-native-roots",
 ] }
 ui.workspace = true
+ui_input.workspace = true
+url.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
+zed_credentials_provider.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

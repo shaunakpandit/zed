@@ -1,8 +1,10 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::dsn;
 
 /// A saved connection. The list lives in `lsp.zsql.settings.connections` in sqls' format, so this
 /// panel and the zsql extension's completion (sqls) read the same connections.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub alias: String,
@@ -10,7 +12,7 @@ pub struct Connection {
     pub data_source_name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Engine {
     #[serde(rename = "sqlite3")]
     Sqlite,
@@ -30,6 +32,22 @@ pub enum Engine {
 }
 
 impl Engine {
+    pub const ALL: [Engine; 4] = [
+        Engine::Postgres,
+        Engine::MySql,
+        Engine::Sqlite,
+        Engine::Redis,
+    ];
+
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Engine::Sqlite => None,
+            Engine::MySql => Some(3306),
+            Engine::Postgres => Some(5432),
+            Engine::Redis => Some(6379),
+        }
+    }
+
     pub fn has_databases(self) -> bool {
         self != Engine::Sqlite
     }
@@ -45,6 +63,120 @@ impl Engine {
             Engine::Postgres => "PostgreSQL",
             Engine::Redis => "Redis",
         }
+    }
+}
+
+/// Where a connection's password is kept in the system keychain (Zed's credentials store).
+pub fn credentials_url(alias: &str) -> String {
+    format!("zsql://{alias}")
+}
+
+/// The connection form's fields. The password goes to the keychain, never into the
+/// connection string in settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectionFields {
+    pub alias: String,
+    pub engine: Engine,
+    /// SQLite's database file.
+    pub path: String,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub require_tls: bool,
+}
+
+impl ConnectionFields {
+    pub fn new(engine: Engine) -> Self {
+        Self {
+            alias: String::new(),
+            engine,
+            path: String::new(),
+            host: "127.0.0.1".into(),
+            port: engine
+                .default_port()
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            require_tls: false,
+        }
+    }
+
+    /// The fields of a saved connection, including a password written into its connection
+    /// string, which saving moves to the keychain.
+    pub fn from_connection(connection: &Connection) -> anyhow::Result<Self> {
+        let mut fields = Self::new(connection.driver);
+        fields.alias = connection.alias.clone();
+        let parts = match connection.driver {
+            Engine::Sqlite => {
+                fields.path = connection.data_source_name.clone();
+                return Ok(fields);
+            }
+            Engine::MySql => dsn::mysql_parts(&connection.data_source_name)?,
+            Engine::Postgres => dsn::postgres_parts(&connection.data_source_name)?,
+            Engine::Redis => dsn::redis_parts(&connection.data_source_name)?,
+        };
+        if parts.socket.is_some() {
+            anyhow::bail!("Unix socket connections can only be edited in settings.json");
+        }
+        fields.host = parts.host;
+        fields.port = parts
+            .port
+            .map(|port| port.to_string())
+            .unwrap_or(fields.port);
+        fields.user = parts.user;
+        fields.password = parts.password.unwrap_or_default();
+        fields.database = parts.database.unwrap_or_default();
+        fields.require_tls = parts.require_tls;
+        Ok(fields)
+    }
+
+    /// The connection to save: its connection string has no password.
+    pub fn to_connection(&self) -> anyhow::Result<Connection> {
+        let alias = self.alias.trim();
+        if alias.is_empty() {
+            anyhow::bail!("Give the connection a name");
+        }
+        let data_source_name = if self.engine == Engine::Sqlite {
+            if self.path.trim().is_empty() {
+                anyhow::bail!("Choose the SQLite database file");
+            }
+            self.path.trim().to_string()
+        } else {
+            if self.host.trim().is_empty() {
+                anyhow::bail!("Enter the host");
+            }
+            let port = match self.port.trim() {
+                "" => None,
+                port => Some(
+                    port.parse::<u16>()
+                        .map_err(|_| anyhow::anyhow!("The port must be a number up to 65535"))?,
+                ),
+            };
+            let parts = dsn::Parts {
+                user: self.user.trim().to_string(),
+                password: None,
+                host: self.host.trim().to_string(),
+                port,
+                socket: None,
+                database: Some(self.database.trim().to_string()).filter(|db| !db.is_empty()),
+                require_tls: self.require_tls,
+            };
+            match self.engine {
+                Engine::MySql => dsn::mysql_dsn(&parts),
+                Engine::Postgres => dsn::postgres_dsn(&parts),
+                Engine::Redis => dsn::redis_dsn(&parts),
+                Engine::Sqlite => unreachable!("handled above"),
+            }
+        };
+        Ok(Connection {
+            alias: alias.to_string(),
+            driver: self.engine,
+            data_source_name,
+        })
     }
 }
 
@@ -116,5 +248,74 @@ mod tests {
     fn no_settings_means_no_connections() {
         assert!(parse(None).is_empty());
         assert!(parse(Some(&json!({ "lowercaseKeywords": true }))).is_empty());
+    }
+
+    #[test]
+    fn form_fields_round_trip_without_the_password() {
+        let saved = Connection {
+            alias: "app".into(),
+            driver: Engine::Postgres,
+            data_source_name:
+                "host=db.local port=5433 user=zsql password=secret dbname=shop sslmode=require"
+                    .into(),
+        };
+        let fields = ConnectionFields::from_connection(&saved).unwrap();
+        assert_eq!(fields.password, "secret");
+        assert_eq!(
+            (fields.host.as_str(), fields.port.as_str()),
+            ("db.local", "5433")
+        );
+        assert!(fields.require_tls);
+        let resaved = fields.to_connection().unwrap();
+        assert!(!resaved.data_source_name.contains("secret"));
+        assert_eq!(
+            ConnectionFields::from_connection(&resaved).unwrap(),
+            ConnectionFields {
+                password: String::new(),
+                ..fields
+            }
+        );
+
+        for engine in [Engine::MySql, Engine::Redis] {
+            let mut fields = ConnectionFields::new(engine);
+            fields.alias = "x".into();
+            fields.user = "u".into();
+            fields.database = "1".into();
+            let connection = fields.to_connection().unwrap();
+            assert_eq!(
+                ConnectionFields::from_connection(&connection).unwrap(),
+                fields
+            );
+        }
+    }
+
+    #[test]
+    fn form_fields_are_validated() {
+        let mut fields = ConnectionFields::new(Engine::MySql);
+        assert!(
+            fields
+                .to_connection()
+                .unwrap_err()
+                .to_string()
+                .contains("name")
+        );
+        fields.alias = "shop".into();
+        fields.port = "99999".into();
+        assert!(
+            fields
+                .to_connection()
+                .unwrap_err()
+                .to_string()
+                .contains("port")
+        );
+        let mut sqlite = ConnectionFields::new(Engine::Sqlite);
+        sqlite.alias = "notes".into();
+        assert!(
+            sqlite
+                .to_connection()
+                .unwrap_err()
+                .to_string()
+                .contains("file")
+        );
     }
 }

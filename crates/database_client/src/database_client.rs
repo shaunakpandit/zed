@@ -1,5 +1,6 @@
 //! The Database panel: a SQL client docked under the editor.
 
+mod connection_form;
 mod connections;
 mod driver;
 mod dsn;

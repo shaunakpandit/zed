@@ -1,12 +1,14 @@
 use std::{
     collections::HashMap,
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use credentials_provider::CredentialsProvider;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window, px,
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
 use lsp::LanguageServerName;
@@ -20,7 +22,8 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
     Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
-    connections::{self, Connection, Engine},
+    connection_form::ConnectionForm,
+    connections::{self, Connection, ConnectionFields, Engine},
     driver::{Canceller, Outcome, ResultSet, Session, Target},
 };
 
@@ -41,6 +44,8 @@ pub struct DatabasePanel {
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
+    /// The add/edit connection form, shown in place of the results while open.
+    form: Option<Entity<ConnectionForm>>,
     _settings: Subscription,
 }
 
@@ -89,6 +94,7 @@ impl DatabasePanel {
             table: cx.new(|cx| TableInteractionState::new(cx)),
             column_widths: cx
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
+            form: None,
             _settings: cx.observe_global::<SettingsStore>(|this, cx| {
                 this.reload_connections(cx);
                 cx.notify();
@@ -138,6 +144,47 @@ impl DatabasePanel {
             .collect()
     }
 
+    /// Opens the connection form, for `alias` or for a new connection.
+    pub fn open_form(
+        &mut self,
+        alias: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = alias.as_ref().and_then(|alias| {
+            self.connections
+                .iter()
+                .flatten()
+                .find(|connection| &connection.alias == alias)
+        });
+        let (fields, error) = match saved.map(ConnectionFields::from_connection) {
+            Some(Ok(fields)) => (fields, None),
+            Some(Err(error)) => (ConnectionFields::new(Engine::Postgres), Some(error)),
+            None => (ConnectionFields::new(Engine::Postgres), None),
+        };
+        let panel = cx.weak_entity();
+        let editing = alias.filter(|_| error.is_none());
+        self.form = Some(cx.new(|cx| {
+            let mut form = ConnectionForm::new(fields, editing, panel, window, cx);
+            if let Some(error) = error {
+                form.show(Err(error), cx);
+            }
+            form
+        }));
+        cx.notify();
+    }
+
+    /// Closes the form; after a save, `saved` is the connection to select.
+    pub fn close_form(&mut self, saved: Option<String>, cx: &mut Context<Self>) {
+        self.form = None;
+        if let Some(alias) = saved {
+            // Its password may have changed.
+            self.sessions.remove(alias.as_str());
+            self.active = Some(alias.into());
+        }
+        cx.notify();
+    }
+
     pub fn select_connection(&mut self, alias: SharedString, cx: &mut Context<Self>) {
         self.active = Some(alias);
         cx.notify();
@@ -175,13 +222,17 @@ impl DatabasePanel {
         let connection = self.active_connection()?.clone();
         let alias: SharedString = connection.alias.clone().into();
         let target = self.target(&alias);
-        let task = Tokio::spawn_result(cx, async move {
-            let (mut session, _) = Session::connect(&connection, &target).await?;
-            if schemas {
-                session.schemas().await
-            } else {
-                session.databases().await
-            }
+        let credentials = zed_credentials_provider::global(cx);
+        let task = cx.spawn(async move |_, cx| {
+            let (mut session, _) = open_session(connection, target, credentials, cx).await?;
+            Tokio::spawn_result(cx, async move {
+                if schemas {
+                    session.schemas().await
+                } else {
+                    session.databases().await
+                }
+            })
+            .await
         });
         Some((alias, task))
     }
@@ -236,6 +287,7 @@ impl DatabasePanel {
             .remove(&alias)
             .filter(|open| open.target == target);
         let canceller = open.as_ref().and_then(|open| open.canceller.clone());
+        let credentials = zed_credentials_provider::global(cx);
 
         let task = cx.spawn({
             let alias = alias.clone();
@@ -244,12 +296,9 @@ impl DatabasePanel {
                 let (session, canceller) = match open {
                     Some(open) => (open.session, open.canceller),
                     None => {
-                        let connect = Tokio::spawn_result(cx, {
-                            let connection = connection.clone();
-                            let target = target.clone();
-                            async move { Session::connect(&connection, &target).await }
-                        });
-                        match connect.await {
+                        match open_session(connection.clone(), target.clone(), credentials, cx)
+                            .await
+                        {
                             Ok(opened) => {
                                 let canceller = opened.1.clone();
                                 this.update(cx, |this, _| this.connected(canceller)).ok();
@@ -400,6 +449,17 @@ impl DatabasePanel {
                                             .color(Color::Muted),
                                     ),
                                 )
+                                .end_slot_on_hover(
+                                    IconButton::new(("edit-connection", index), IconName::Pencil)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(ui::Tooltip::text("Edit Connection"))
+                                        .on_click(cx.listener({
+                                            let alias = alias.clone();
+                                            move |this, _, window, cx| {
+                                                this.open_form(Some(alias.to_string()), window, cx)
+                                            }
+                                        })),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.active = Some(alias.clone());
                                     cx.notify();
@@ -416,6 +476,12 @@ impl DatabasePanel {
                             .tooltip(ui::Tooltip::text(error.clone()))
                             .into_any_element(),
                     }),
+            )
+            .child(
+                Button::new("new-connection", "New Connection")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
             )
     }
 
@@ -648,6 +714,24 @@ impl DatabasePanel {
     }
 }
 
+/// Connects with the password saved in the keychain for this connection, if there is one.
+async fn open_session(
+    connection: Connection,
+    target: Target,
+    credentials: Arc<dyn CredentialsProvider>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<(Session, Option<Canceller>)> {
+    let password = credentials
+        .read_credentials(&connections::credentials_url(&connection.alias), cx)
+        .await?
+        .map(|(_, password)| String::from_utf8(password))
+        .transpose()?;
+    Tokio::spawn_result(cx, async move {
+        Session::connect(&connection, &target, password.as_deref()).await
+    })
+    .await
+}
+
 /// Widths from the header and the first rows: about 7px per character, between 60px and 400px.
 fn column_widths(set: &ResultSet) -> Vec<AbsoluteLength> {
     let row_number = AbsoluteLength::Pixels(px(16. + 7. * set.rows.len().to_string().len() as f32));
@@ -697,7 +781,7 @@ fn sql_preview(sql: &SharedString, cx: &App) -> impl IntoElement {
 
 impl Render for DatabasePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.connections.is_empty() {
+        let body = if self.connections.is_empty() && self.form.is_none() {
             v_flex()
                 .size_full()
                 .items_center()
@@ -705,14 +789,31 @@ impl Render for DatabasePanel {
                 .gap_2()
                 .child(Label::new("No connections"))
                 .child(
-                    Label::new("Add them under lsp.zsql.settings.connections in your settings.")
-                        .color(Color::Muted),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("first-connection", "New Connection")
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_form(None, window, cx)
+                                })),
+                        )
+                        .child(Button::new("open-settings", "Open Settings").on_click(
+                            |_, window, cx| {
+                                window.dispatch_action(
+                                    zed_actions::OpenSettingsFile.boxed_clone(),
+                                    cx,
+                                )
+                            },
+                        )),
                 )
-                .child(
-                    Button::new("open-settings", "Open Settings").on_click(|_, window, cx| {
-                        window.dispatch_action(zed_actions::OpenSettingsFile.boxed_clone(), cx)
-                    }),
-                )
+                .into_any_element()
+        } else if let Some(form) = &self.form {
+            h_flex()
+                .size_full()
+                .items_start()
+                .child(self.render_connections(cx))
+                .child(div().flex_1().min_w_0().h_full().child(form.clone()))
                 .into_any_element()
         } else {
             h_flex()

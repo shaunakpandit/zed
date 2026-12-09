@@ -111,9 +111,11 @@ impl Canceller {
 impl Session {
     /// The canceller is `None` when the engine can't stop a command on the server side (Redis
     /// runs each command to completion); cancelling then drops the run and its connection.
+    /// `password` comes from the keychain; without it, a password in the connection string is used.
     pub async fn connect(
         connection: &Connection,
         target: &Target,
+        password: Option<&str>,
     ) -> Result<(Session, Option<Canceller>)> {
         match connection.driver {
             Engine::Sqlite => {
@@ -130,7 +132,7 @@ impl Session {
                 ))
             }
             Engine::MySql => {
-                let mut options = dsn::mysql(&connection.data_source_name)?;
+                let mut options = dsn::mysql(&connection.data_source_name, password)?;
                 if let Some(database) = &target.database {
                     options = options.database(database);
                 }
@@ -147,7 +149,7 @@ impl Session {
                 ))
             }
             Engine::Postgres => {
-                let mut options = dsn::postgres(&connection.data_source_name)?;
+                let mut options = dsn::postgres(&connection.data_source_name, password)?;
                 if let Some(database) = &target.database {
                     options = options.database(database);
                 }
@@ -168,7 +170,14 @@ impl Session {
                 ))
             }
             Engine::Redis => {
-                let client = redis::Client::open(connection.data_source_name.as_str())?;
+                let mut info = redis::IntoConnectionInfo::into_connection_info(
+                    connection.data_source_name.as_str(),
+                )?;
+                if let Some(password) = password {
+                    let settings = info.redis_settings().clone().set_password(password);
+                    info = info.set_redis_settings(settings);
+                }
+                let client = redis::Client::open(info)?;
                 // The default 500 ms reply timeout fails blocking commands like BLPOP while leaving
                 // them blocked on the server, in front of every later command on this connection.
                 let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
@@ -394,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn runs_statements_and_formats_cells() {
         let (_dir, connection) = notes_db();
-        let (mut session, _) = Session::connect(&connection, &Target::default())
+        let (mut session, _) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
 
@@ -431,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn truncates_at_the_row_limit() {
         let (_dir, connection) = notes_db();
-        let (mut session, _) = Session::connect(&connection, &Target::default())
+        let (mut session, _) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         let sql = format!(
@@ -446,7 +455,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_interrupts_a_running_statement() {
         let (_dir, connection) = notes_db();
-        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+        let (mut session, canceller) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         let canceller = canceller.unwrap();
@@ -486,7 +495,7 @@ mod tests {
     }
 
     async fn server_suite(connection: Connection, endless: &str) {
-        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+        let (mut session, canceller) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         let canceller = canceller.unwrap();
@@ -568,7 +577,7 @@ mod tests {
         let Some(connection) = server("ZSQL_TEST_REDIS", Engine::Redis) else {
             return;
         };
-        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+        let (mut session, canceller) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         assert!(canceller.is_none());
@@ -615,7 +624,7 @@ mod tests {
         let Some(connection) = server("ZSQL_TEST_POSTGRES", Engine::Postgres) else {
             return;
         };
-        let (mut session, _) = Session::connect(&connection, &Target::default())
+        let (mut session, _) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         session
@@ -641,7 +650,7 @@ mod tests {
             database: Some("shop".into()),
             schema: Some("zsql s".into()),
         };
-        let (mut in_schema, _) = Session::connect(&connection, &target).await.unwrap();
+        let (mut in_schema, _) = Session::connect(&connection, &target, None).await.unwrap();
         assert_eq!(
             first_cell(in_schema.execute("select id from t").await.unwrap()).as_deref(),
             Some("7")
@@ -661,7 +670,7 @@ mod tests {
             database: Some("information_schema".into()),
             schema: None,
         };
-        let (mut session, _) = Session::connect(&connection, &target).await.unwrap();
+        let (mut session, _) = Session::connect(&connection, &target, None).await.unwrap();
         let databases = session.databases().await.unwrap();
         assert!(databases.contains(&"shop".to_string()), "{databases:?}");
         assert_eq!(
@@ -676,7 +685,7 @@ mod tests {
         let Some(connection) = server("ZSQL_TEST_REDIS", Engine::Redis) else {
             return;
         };
-        let (mut first, _) = Session::connect(&connection, &Target::default())
+        let (mut first, _) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         assert_eq!(first.databases().await.unwrap().len(), 16);
@@ -684,7 +693,7 @@ mod tests {
             database: Some("1".into()),
             schema: None,
         };
-        let (mut second, _) = Session::connect(&connection, &target).await.unwrap();
+        let (mut second, _) = Session::connect(&connection, &target, None).await.unwrap();
         second.execute("SET zsql:in-db-1 yes").await.unwrap();
         assert_eq!(
             first_cell(first.execute("GET zsql:in-db-1").await.unwrap()),
@@ -700,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_has_no_databases_or_schemas() {
         let (_dir, connection) = notes_db();
-        let (mut session, _) = Session::connect(&connection, &Target::default())
+        let (mut session, _) = Session::connect(&connection, &Target::default(), None)
             .await
             .unwrap();
         assert!(session.databases().await.is_err());

@@ -4625,7 +4625,9 @@ name = "database_client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "credentials_provider",
  "editor",
+ "fs",
  "futures 0.3.34",
  "fuzzy",
  "gpui",
@@ -4642,8 +4644,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "ui",
+ "ui_input",
+ "url",
  "workspace",
  "zed_actions",
+ "zed_credentials_provider",
 ]
 
 [[package]]
