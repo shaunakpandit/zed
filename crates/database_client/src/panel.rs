@@ -482,6 +482,9 @@ impl DatabasePanel {
         };
         if let Some(alias) = schema_changed {
             self.refresh_explorer(&alias, cx);
+            // Resending the session makes zed-db's proxy reconnect sqls, which is how sqls
+            // rebuilds the table list completion reads.
+            self.sync_completion(cx);
         }
         cx.notify();
     }
