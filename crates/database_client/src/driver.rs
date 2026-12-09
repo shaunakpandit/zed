@@ -1,4 +1,6 @@
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::Arc};
+
+use parking_lot::Mutex;
 
 use anyhow::{Result, bail};
 use futures::{StreamExt as _, stream::BoxStream};
@@ -54,7 +56,7 @@ pub struct TableSchema {
 
 /// An open connection, kept between runs so session state (attached databases, settings) lasts.
 pub enum Session {
-    Sqlite(SqliteConnection),
+    Sqlite(SqliteSession),
     MySql(MySqlConnection),
     Postgres(PgConnection),
     Redis(redis::aio::MultiplexedConnection),
@@ -76,20 +78,37 @@ pub enum Canceller {
     },
 }
 
-#[derive(Clone, Copy)]
-pub struct SqliteInterrupt(NonNull<libsqlite3_sys::sqlite3>);
+/// The connection's handle while it's open, `None` once its session is dropped. Cancelling holds
+/// the lock while it interrupts, so the connection can't close underneath it.
+#[derive(Clone)]
+pub struct SqliteInterrupt(Arc<Mutex<Option<SqliteHandle>>>);
 
-// SAFETY: sqlite3_interrupt may be called from any thread while the connection is open. The panel
-// calls it only while the run that owns the connection is in progress, so the connection is open.
-unsafe impl Send for SqliteInterrupt {}
-unsafe impl Sync for SqliteInterrupt {}
+struct SqliteHandle(NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: sqlite3_interrupt may be called from any thread while the connection is open, and
+// SqliteSession clears the handle (under the lock) before its connection closes.
+unsafe impl Send for SqliteHandle {}
+
+pub struct SqliteSession {
+    connection: SqliteConnection,
+    interrupt: SqliteInterrupt,
+}
+
+impl Drop for SqliteSession {
+    fn drop(&mut self) {
+        *self.interrupt.0.lock() = None;
+    }
+}
 
 impl Canceller {
     pub async fn cancel(self) -> Result<()> {
         match self {
-            Canceller::Sqlite(handle) => unsafe {
-                libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr())
-            },
+            Canceller::Sqlite(interrupt) => {
+                if let Some(handle) = interrupt.0.lock().as_ref() {
+                    // SAFETY: the handle is still set, so the connection is open (see SqliteHandle).
+                    unsafe { libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr()) }
+                }
+            }
             Canceller::MySql {
                 options,
                 connection_id,
@@ -124,6 +143,12 @@ impl Session {
         target: &Target,
         password: Option<&str>,
     ) -> Result<(Session, Option<Canceller>)> {
+        if connection.ssh_config.is_some() {
+            bail!(
+                "{} uses an SSH tunnel (sshConfig), which the Database panel can't open yet",
+                connection.alias
+            );
+        }
         match connection.driver {
             Engine::Sqlite => {
                 // shortcut: dataSourceName is used as a plain path; go-sqlite3's `file:...?mode=ro`
@@ -133,9 +158,13 @@ impl Session {
                     .connect()
                     .await?;
                 let handle = connection.lock_handle().await?.as_raw_handle();
+                let interrupt = SqliteInterrupt(Arc::new(Mutex::new(Some(SqliteHandle(handle)))));
                 Ok((
-                    Session::Sqlite(connection),
-                    Some(Canceller::Sqlite(SqliteInterrupt(handle))),
+                    Session::Sqlite(SqliteSession {
+                        connection,
+                        interrupt: interrupt.clone(),
+                    }),
+                    Some(Canceller::Sqlite(interrupt)),
                 ))
             }
             Engine::MySql => {
@@ -280,9 +309,9 @@ impl Session {
 
     pub async fn execute(&mut self, sql: &str) -> Result<Outcome> {
         match self {
-            Session::Sqlite(connection) => {
+            Session::Sqlite(session) => {
                 collect(
-                    sqlx::raw_sql(sql).fetch_many(&mut *connection),
+                    sqlx::raw_sql(sql).fetch_many(&mut session.connection),
                     SqliteQueryResult::rows_affected,
                     sqlite_cell,
                 )
@@ -433,6 +462,7 @@ mod tests {
             alias: "notes".into(),
             driver: Engine::Sqlite,
             data_source_name: path.to_string_lossy().into_owned(),
+            ssh_config: None,
         };
         std::fs::File::create(&path).unwrap();
         (dir, connection)
@@ -536,6 +566,7 @@ mod tests {
             alias: "test".into(),
             driver,
             data_source_name,
+            ssh_config: None,
         })
     }
 
@@ -812,5 +843,15 @@ mod tests {
             assert_eq!(columns, ["id", "label"], "{engine:?}");
             session.execute("drop table zsql_explored").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_the_session_is_gone_does_nothing() {
+        let (_dir, connection) = notes_db();
+        let (session, canceller) = Session::connect(&connection, &Target::default(), None)
+            .await
+            .unwrap();
+        drop(session);
+        canceller.unwrap().cancel().await.unwrap();
     }
 }

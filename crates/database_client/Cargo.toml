@@ -23,6 +23,8 @@ gpui.workspace = true
 gpui_tokio.workspace = true
 libsqlite3-sys.workspace = true
 lsp.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
 picker.workspace = true
 project.workspace = true
 # Not in the workspace manifest, to keep the fork's edits to upstream files small.

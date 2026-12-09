@@ -107,7 +107,9 @@ pub fn reply_grid(args: &[String], reply: Value) -> ResultSet {
                 &[key, value],
                 values
                     .chunks(2)
-                    .map(|pair| pair.iter().map(cell).collect())
+                    // An odd count (CONFIG HELP, HSCAN ... NOVALUES) leaves a last item alone;
+                    // the grid needs every row as wide as its columns.
+                    .map(|pair| vec![pair.first().and_then(cell), pair.get(1).and_then(cell)])
                     .collect(),
             ),
             None => grid(
@@ -222,5 +224,16 @@ mod tests {
 
         let set = reply_grid(&args("SET a 1"), Value::Okay);
         assert_eq!(texts(&set), [[Some("OK")]]);
+    }
+
+    #[test]
+    fn odd_pair_replies_fill_every_row() {
+        let bulk = |text: &str| Value::BulkString(text.as_bytes().to_vec());
+        let set = reply_grid(
+            &args("CONFIG HELP"),
+            Value::Array(vec![bulk("a"), bulk("b"), bulk("c")]),
+        );
+        assert!(set.rows.iter().all(|row| row.len() == set.columns.len()));
+        assert_eq!(texts(&set), [[Some("a"), Some("b")], [Some("c"), None]]);
     }
 }

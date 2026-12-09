@@ -37,6 +37,10 @@ pub struct DatabasePanel {
     connections: Vec<Result<Connection, String>>,
     /// The alias queries run against.
     active: Option<SharedString>,
+    /// The last SQL and Redis connections used, so a file of the other kind doesn't move your
+    /// next run to a different connection.
+    last_sql: Option<SharedString>,
+    last_redis: Option<SharedString>,
     /// Open sessions by alias. A session is taken out while it runs a statement and put back
     /// when the statement ends; it's reused only while its settings and target still match.
     sessions: HashMap<SharedString, OpenSession>,
@@ -109,6 +113,8 @@ impl DatabasePanel {
             position: DockPosition::Bottom,
             connections: Vec::new(),
             active: None,
+            last_sql: None,
+            last_redis: None,
             sessions: HashMap::default(),
             targets: HashMap::default(),
             run: None,
@@ -120,8 +126,13 @@ impl DatabasePanel {
             expanded_tables: HashSet::default(),
             _subscriptions: [
                 cx.observe_global::<SettingsStore>(|this, cx| {
+                    let active = this.active.clone();
                     this.reload_connections(cx);
-                    this.sync_completion(cx);
+                    // zed-db's proxy refills passwords in every configuration Zed sends, so only
+                    // a changed active connection needs a new session.
+                    if this.active != active {
+                        this.sync_completion(cx);
+                    }
                     cx.notify();
                 }),
                 cx.subscribe(&lsp_store, |this, _, event, cx| {
@@ -214,16 +225,37 @@ impl DatabasePanel {
         if let Some(alias) = saved {
             // Its password may have changed.
             self.sessions.remove(alias.as_str());
-            self.active = Some(alias.into());
-            self.sync_completion(cx);
+            // Resend even if it was already active: its password may have changed.
+            self.active = None;
+            self.set_active(alias.into(), cx);
         }
         cx.notify();
     }
 
     pub fn select_connection(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        self.set_active(alias, cx);
+        cx.notify();
+    }
+
+    /// Makes `alias` the active connection, remembers it as the last one of its kind (SQL or
+    /// Redis), and points completion at it.
+    fn set_active(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        if self.active.as_ref() == Some(&alias) {
+            return;
+        }
+        let redis = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+            .map(|connection| connection.driver == Engine::Redis);
+        match redis {
+            Some(true) => self.last_redis = Some(alias.clone()),
+            Some(false) => self.last_sql = Some(alias.clone()),
+            None => {}
+        }
         self.active = Some(alias);
         self.sync_completion(cx);
-        cx.notify();
     }
 
     /// Sends the active connection and database to every running zsql language server. Redis
@@ -333,16 +365,18 @@ impl DatabasePanel {
         if self.is_running() {
             return;
         }
-        let fits = |connection: &&Connection| (connection.driver == Engine::Redis) == redis;
-        let mut valid = self.connections.iter().flatten();
-        let Some(connection) = valid
-            .clone()
-            .find(|connection| {
-                fits(connection) && Some(connection.alias.as_str()) == self.active.as_deref()
-            })
-            .or_else(|| valid.find(fits))
-            .cloned()
-        else {
+        let last_of_kind = if redis {
+            &self.last_redis
+        } else {
+            &self.last_sql
+        };
+        let Some(connection) = pick_connection(
+            self.connections.iter().flatten(),
+            self.active.as_deref(),
+            last_of_kind.as_deref(),
+            redis,
+        )
+        .cloned() else {
             self.run = Some(QueryRun {
                 connection: SharedString::default(),
                 sql: sql.trim().to_string().into(),
@@ -360,15 +394,12 @@ impl DatabasePanel {
             return;
         };
         let alias: SharedString = connection.alias.clone().into();
-        if self.active.as_ref() != Some(&alias) {
-            self.active = Some(alias.clone());
-            self.sync_completion(cx);
-        }
+        self.set_active(alias.clone(), cx);
         let target = self.target(&alias);
         let open = self
             .sessions
             .remove(&alias)
-            .filter(|open| open.target == target);
+            .filter(|open| open.target == target && open.connection == connection);
         let canceller = open.as_ref().and_then(|open| open.canceller.clone());
         let credentials = zed_credentials_provider::global(cx);
 
@@ -403,15 +434,25 @@ impl DatabasePanel {
                 let result = match execute.await {
                     Ok((session, result)) => {
                         this.update(cx, |this, _| {
-                            this.sessions.insert(
-                                alias,
-                                OpenSession {
-                                    connection,
-                                    target,
-                                    session,
-                                    canceller,
-                                },
-                            );
+                            // Keep the session only if it's still what a run would open: the
+                            // settings or target may have changed while it ran, and a truncated
+                            // result leaves rows on the wire the next statement would wait for.
+                            let current =
+                                this.connections.iter().flatten().any(|c| *c == connection)
+                                    && this.target(&alias) == target;
+                            let truncated =
+                                matches!(&result, Ok(Outcome::Rows(set)) if set.truncated);
+                            if current && !truncated {
+                                this.sessions.insert(
+                                    alias,
+                                    OpenSession {
+                                        connection,
+                                        target,
+                                        session,
+                                        canceller,
+                                    },
+                                );
+                            }
                         })
                         .ok();
                         result.map_err(|error| error.to_string())
@@ -466,7 +507,9 @@ impl DatabasePanel {
         let elapsed = run.started.elapsed();
         let schema_changed =
             (result.is_ok() && changes_schema(&run.sql)).then(|| run.connection.clone());
-        run.state = if cancel_requested {
+        // A cancel that arrived too early or too late leaves the statement to finish; then its
+        // real result shows, so a cancelled UPDATE that committed doesn't look like it didn't.
+        run.state = if cancel_requested && result.is_err() {
             RunState::Cancelled { elapsed }
         } else {
             if let Ok(Outcome::Rows(set)) = &result {
@@ -739,7 +782,10 @@ impl DatabasePanel {
             Engine::MySql => format!("`{}`", table.replace('`', "``")),
             _ => format!("\"{}\"", table.replace('"', "\"\"")),
         };
-        self.active = Some(alias);
+        if self.is_running() {
+            return;
+        }
+        self.set_active(alias, cx);
         self.run(format!("select * from {quoted} limit 100"), false, cx);
     }
 
@@ -972,6 +1018,26 @@ impl DatabasePanel {
     }
 }
 
+/// The connection a file runs against: the selected one if it's the file's kind (Redis or SQL),
+/// else the last one of that kind used, else the first.
+fn pick_connection<'a>(
+    connections: impl Iterator<Item = &'a Connection> + Clone,
+    active: Option<&str>,
+    last_of_kind: Option<&str>,
+    redis: bool,
+) -> Option<&'a Connection> {
+    let fits = |connection: &&Connection| (connection.driver == Engine::Redis) == redis;
+    let named = |alias: Option<&str>| {
+        connections
+            .clone()
+            .filter(fits)
+            .find(|connection| Some(connection.alias.as_str()) == alias)
+    };
+    named(active)
+        .or_else(|| named(last_of_kind))
+        .or_else(|| connections.clone().find(fits))
+}
+
 /// Whether a statement may have added, changed or removed tables, so the explorer reloads.
 /// shortcut: matches keywords anywhere, so a keyword inside a string reloads needlessly.
 fn changes_schema(sql: &str) -> bool {
@@ -1010,7 +1076,11 @@ fn column_widths(set: &ResultSet) -> Vec<AbsoluteLength> {
             .rows
             .iter()
             .take(100)
-            .map(|row| row[index].as_ref().map_or(4, |text| text.chars().count()))
+            .map(|row| {
+                row.get(index)
+                    .and_then(Option::as_ref)
+                    .map_or(4, |text| text.chars().count())
+            })
             .chain([column.name.chars().count() + column.type_name.chars().count() + 1])
             .max()
             .unwrap_or(4);
@@ -1176,4 +1246,32 @@ pub(crate) fn spinner() -> Icon {
         .size(IconSize::Small)
         .color(Color::Accent)
         .with_rotate_animation(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_the_other_kind_does_not_move_the_next_run() {
+        let connection = |alias: &str, driver| Connection {
+            alias: alias.into(),
+            driver,
+            data_source_name: String::new(),
+            ssh_config: None,
+        };
+        let connections = [
+            connection("first", Engine::Postgres),
+            connection("picked", Engine::MySql),
+            connection("cache", Engine::Redis),
+        ];
+        let pick = |active, last, redis| {
+            pick_connection(connections.iter(), active, last, redis).map(|c| c.alias.as_str())
+        };
+        assert_eq!(pick(Some("picked"), None, false), Some("picked"));
+        // After a .redis file made `cache` active, SQL goes back to the SQL connection last used.
+        assert_eq!(pick(Some("cache"), Some("picked"), false), Some("picked"));
+        assert_eq!(pick(Some("picked"), None, true), Some("cache"));
+        assert_eq!(pick(None, None, false), Some("first"));
+    }
 }

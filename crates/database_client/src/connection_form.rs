@@ -18,6 +18,8 @@ use crate::{
 /// without its password, which goes to the system keychain.
 pub struct ConnectionForm {
     panel: WeakEntity<DatabasePanel>,
+    /// What the form was opened with; carries the parts it has no inputs for.
+    original: ConnectionFields,
     /// The alias of the connection being edited; `None` while adding one.
     editing: Option<String>,
     engine: Engine,
@@ -57,6 +59,7 @@ impl ConnectionForm {
         password.update(cx, |password, cx| password.set_masked(true, window, cx));
         Self {
             panel,
+            original: fields.clone(),
             editing,
             engine: fields.engine,
             require_tls: fields.require_tls,
@@ -83,6 +86,7 @@ impl ConnectionForm {
             password: self.password.read(cx).text(cx),
             database: self.database.read(cx).text(cx),
             require_tls: self.require_tls,
+            ..self.original.clone()
         }
     }
 
@@ -179,14 +183,19 @@ impl ConnectionForm {
             let result = async {
                 let url = credentials_url(&connection.alias);
                 let renamed_from = editing.as_ref().filter(|old| **old != connection.alias);
-                let password = match (fields.password.is_empty(), renamed_from) {
-                    (false, _) => Some(fields.password.into_bytes()),
-                    // Keep the saved password under the new name.
-                    (true, Some(old)) => credentials
+                // Deleting a missing keychain entry is an error on macOS and Windows, so look first.
+                let saved_under_old_name = match renamed_from {
+                    Some(old) => credentials
                         .read_credentials(&credentials_url(old), cx)
                         .await?
                         .map(|(_, password)| password),
-                    (true, None) => None,
+                    None => None,
+                };
+                let password = if fields.password.is_empty() {
+                    // Keep the saved password under the new name.
+                    saved_under_old_name.clone()
+                } else {
+                    Some(fields.password.into_bytes())
                 };
                 if let Some(password) = password {
                     credentials
@@ -194,7 +203,7 @@ impl ConnectionForm {
                         .await
                         .context("saving the password to the keychain")?;
                 }
-                if let Some(old) = renamed_from {
+                if let (Some(old), Some(_)) = (renamed_from, &saved_under_old_name) {
                     credentials
                         .delete_credentials(&credentials_url(old), cx)
                         .await?;
@@ -231,9 +240,12 @@ impl ConnectionForm {
         let credentials = zed_credentials_provider::global(cx);
         let fs = <dyn Fs>::global(cx);
         self._task = Some(cx.spawn(async move |this, cx| {
-            let deleted = credentials
-                .delete_credentials(&credentials_url(&alias), cx)
-                .await;
+            let url = credentials_url(&alias);
+            let deleted = match credentials.read_credentials(&url, cx).await {
+                Ok(Some(_)) => credentials.delete_credentials(&url, cx).await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
             cx.update(|cx| {
                 settings::update_settings_file(fs, cx, move |settings, _| {
                     edit_connections(settings, |list| {
@@ -430,6 +442,7 @@ mod tests {
             alias: "store".into(),
             driver: Engine::MySql,
             data_source_name: "u@tcp(db:3306)/shop".into(),
+            ssh_config: None,
         };
         upsert(&mut list, "shop", &renamed);
         assert_eq!(
@@ -440,6 +453,7 @@ mod tests {
             alias: "cache".into(),
             driver: Engine::Redis,
             data_source_name: "redis://127.0.0.1:6379/0".into(),
+            ssh_config: None,
         };
         upsert(&mut list, "cache", &added);
         assert_eq!(list.len(), 3);

@@ -4634,6 +4634,8 @@ dependencies = [
  "gpui_tokio",
  "libsqlite3-sys",
  "lsp",
+ "parking_lot",
+ "percent-encoding",
  "picker",
  "project",
  "redis",

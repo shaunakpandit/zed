@@ -10,6 +10,10 @@ pub struct Connection {
     pub alias: String,
     pub driver: Engine,
     pub data_source_name: String,
+    /// sqls' SSH tunnel. The panel can't tunnel yet, so it refuses these connections rather
+    /// than reach whatever database listens on the tunnel's local address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,6 +89,10 @@ pub struct ConnectionFields {
     pub password: String,
     pub database: String,
     pub require_tls: bool,
+    /// The saved connection's sslmode and other parameters, kept unless the form changes them.
+    pub ssl_mode: Option<String>,
+    pub params: Vec<(String, String)>,
+    pub ssh_config: Option<serde_json::Value>,
 }
 
 impl ConnectionFields {
@@ -102,6 +110,9 @@ impl ConnectionFields {
             password: String::new(),
             database: String::new(),
             require_tls: false,
+            ssl_mode: None,
+            params: Vec::new(),
+            ssh_config: None,
         }
     }
 
@@ -110,6 +121,7 @@ impl ConnectionFields {
     pub fn from_connection(connection: &Connection) -> anyhow::Result<Self> {
         let mut fields = Self::new(connection.driver);
         fields.alias = connection.alias.clone();
+        fields.ssh_config = connection.ssh_config.clone();
         let parts = match connection.driver {
             Engine::Sqlite => {
                 fields.path = connection.data_source_name.clone();
@@ -130,7 +142,9 @@ impl ConnectionFields {
         fields.user = parts.user;
         fields.password = parts.password.unwrap_or_default();
         fields.database = parts.database.unwrap_or_default();
-        fields.require_tls = parts.require_tls;
+        fields.require_tls = parts.ssl_mode.as_deref().is_some_and(requires_tls);
+        fields.ssl_mode = parts.ssl_mode;
+        fields.params = parts.params;
         Ok(fields)
     }
 
@@ -163,7 +177,9 @@ impl ConnectionFields {
                 port,
                 socket: None,
                 database: Some(self.database.trim().to_string()).filter(|db| !db.is_empty()),
-                require_tls: self.require_tls,
+                ssl_mode: (self.engine == Engine::Postgres)
+                    .then(|| ssl_mode(self.require_tls, self.ssl_mode.as_deref())),
+                params: self.params.clone(),
             };
             match self.engine {
                 Engine::MySql => dsn::mysql_dsn(&parts),
@@ -176,7 +192,22 @@ impl ConnectionFields {
             alias: alias.to_string(),
             driver: self.engine,
             data_source_name,
+            ssh_config: self.ssh_config.clone(),
         })
+    }
+}
+
+fn requires_tls(ssl_mode: &str) -> bool {
+    matches!(ssl_mode, "require" | "verify-ca" | "verify-full")
+}
+
+/// The sslmode to save: the original one while it agrees with the Require TLS box (so
+/// verify-full stays verify-full), else the plain mode the box asks for.
+fn ssl_mode(require_tls: bool, original: Option<&str>) -> String {
+    match original {
+        Some(mode) if requires_tls(mode) == require_tls => mode.to_string(),
+        _ if require_tls => "require".to_string(),
+        _ => "disable".to_string(),
     }
 }
 
@@ -256,8 +287,9 @@ mod tests {
             alias: "app".into(),
             driver: Engine::Postgres,
             data_source_name:
-                "host=db.local port=5433 user=zsql password=secret dbname=shop sslmode=require"
+                "host=db.local port=5433 user=zsql password=secret dbname=shop sslmode=verify-full"
                     .into(),
+            ssh_config: None,
         };
         let fields = ConnectionFields::from_connection(&saved).unwrap();
         assert_eq!(fields.password, "secret");
