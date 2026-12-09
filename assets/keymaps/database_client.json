@@ -1,7 +1,7 @@
 // The Database panel's bindings (crates/database_client), loaded after Zed's own keymaps.
 [
   {
-    "context": "Editor && extension == sql",
+    "context": "Editor && (extension == sql || extension == redis)",
     "bindings": {
       "secondary-enter": "database_client::Run"
     }

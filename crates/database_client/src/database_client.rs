@@ -4,6 +4,7 @@ mod connections;
 mod driver;
 mod dsn;
 mod panel;
+mod redis_commands;
 mod statement;
 mod status;
 
@@ -57,7 +58,20 @@ fn run(
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         return;
     };
-    let sql = editor.update(cx, |editor, cx| {
+    let (sql, redis) = editor.update(cx, |editor, cx| {
+        let redis = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| {
+                buffer
+                    .read(cx)
+                    .file()?
+                    .full_path(cx)
+                    .extension()
+                    .map(|e| e.eq_ignore_ascii_case("redis"))
+            })
+            .unwrap_or(false);
         let snapshot = editor.display_snapshot(cx);
         let selection = editor.selections.newest::<MultiBufferOffset>(&snapshot);
         let text = snapshot.buffer_snapshot().text();
@@ -66,7 +80,7 @@ fn run(
         } else {
             selection.start.0..selection.end.0
         };
-        text[range].to_string()
+        (text[range].to_string(), redis)
     });
     if sql.trim().is_empty() {
         return;
@@ -76,5 +90,5 @@ fn run(
     };
     // Show the results without taking focus from the editor.
     workspace.open_panel::<DatabasePanel>(window, cx);
-    panel.update(cx, |panel, cx| panel.run(sql, cx));
+    panel.update(cx, |panel, cx| panel.run(sql, redis, cx));
 }

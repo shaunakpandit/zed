@@ -21,6 +21,8 @@ gpui_tokio.workspace = true
 libsqlite3-sys.workspace = true
 lsp.workspace = true
 project.workspace = true
+# Not in the workspace manifest, to keep the fork's edits to upstream files small.
+redis = { version = "=1.8.2", default-features = false, features = ["tokio-comp"] }
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true

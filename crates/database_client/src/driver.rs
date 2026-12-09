@@ -13,7 +13,7 @@ use sqlx::{
 
 use crate::{
     connections::{Connection, Engine},
-    dsn,
+    dsn, redis_commands,
 };
 
 /// Results past this many rows are dropped, and the result says it was truncated.
@@ -43,6 +43,7 @@ pub enum Session {
     Sqlite(SqliteConnection),
     MySql(MySqlConnection),
     Postgres(PgConnection),
+    Redis(redis::aio::MultiplexedConnection),
 }
 
 /// Stops the statement a session is running, on the server side.
@@ -101,7 +102,9 @@ impl Canceller {
 }
 
 impl Session {
-    pub async fn connect(connection: &Connection) -> Result<(Session, Canceller)> {
+    /// The canceller is `None` when the engine can't stop a command on the server side (Redis
+    /// runs each command to completion); cancelling then drops the run and its connection.
+    pub async fn connect(connection: &Connection) -> Result<(Session, Option<Canceller>)> {
         match connection.driver {
             Engine::Sqlite => {
                 // shortcut: dataSourceName is used as a plain path; go-sqlite3's `file:...?mode=ro`
@@ -113,7 +116,7 @@ impl Session {
                 let handle = connection.lock_handle().await?.as_raw_handle();
                 Ok((
                     Session::Sqlite(connection),
-                    Canceller::Sqlite(SqliteInterrupt(handle)),
+                    Some(Canceller::Sqlite(SqliteInterrupt(handle))),
                 ))
             }
             Engine::MySql => {
@@ -124,10 +127,10 @@ impl Session {
                     .await?;
                 Ok((
                     Session::MySql(connection),
-                    Canceller::MySql {
+                    Some(Canceller::MySql {
                         options,
                         connection_id,
-                    },
+                    }),
                 ))
             }
             Engine::Postgres => {
@@ -138,13 +141,22 @@ impl Session {
                     .await?;
                 Ok((
                     Session::Postgres(connection),
-                    Canceller::Postgres {
+                    Some(Canceller::Postgres {
                         options,
                         backend_pid,
-                    },
+                    }),
                 ))
             }
-            engine => bail!("{} connections aren't supported yet", engine.label()),
+            Engine::Redis => {
+                let client = redis::Client::open(connection.data_source_name.as_str())?;
+                // The default 500 ms reply timeout fails blocking commands like BLPOP while leaving
+                // them blocked on the server, in front of every later command on this connection.
+                let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
+                let connection = client
+                    .get_multiplexed_async_connection_with_config(&config)
+                    .await?;
+                Ok((Session::Redis(connection), None))
+            }
         }
     }
 
@@ -173,6 +185,24 @@ impl Session {
                     text_cell::<Postgres>,
                 )
                 .await
+            }
+            Session::Redis(connection) => {
+                let mut last = None;
+                for line in redis_commands::command_lines(sql) {
+                    let args = redis_commands::split_command(line)?;
+                    let Some((name, rest)) = args.split_first() else {
+                        continue;
+                    };
+                    let reply = redis::cmd(name)
+                        .arg(rest)
+                        .query_async::<redis::Value>(connection)
+                        .await?;
+                    last = Some(redis_commands::reply_grid(&args, reply));
+                }
+                match last {
+                    Some(set) => Ok(Outcome::Rows(set)),
+                    None => bail!("no Redis command on these lines"),
+                }
             }
         }
     }
@@ -333,6 +363,7 @@ mod tests {
     async fn cancel_interrupts_a_running_statement() {
         let (_dir, connection) = notes_db();
         let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        let canceller = canceller.unwrap();
         // Counts forever until interrupted.
         let endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n";
         let started = Instant::now();
@@ -370,6 +401,7 @@ mod tests {
 
     async fn server_suite(connection: Connection, endless: &str) {
         let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        let canceller = canceller.unwrap();
         session
             .execute("drop table if exists zsql_test")
             .await
@@ -441,5 +473,40 @@ mod tests {
         if let Some(connection) = server("ZSQL_TEST_POSTGRES", Engine::Postgres) {
             server_suite(connection, "select pg_sleep(60)").await;
         }
+    }
+
+    #[tokio::test]
+    async fn redis_server() {
+        let Some(connection) = server("ZSQL_TEST_REDIS", Engine::Redis) else {
+            return;
+        };
+        let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        assert!(canceller.is_none());
+        let set = rows(
+            session
+                .execute("DEL zsql:user\nHSET zsql:user name Ada \"favorite color\" green\n# read it back\nHGETALL zsql:user")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(set.columns[0].name.as_ref(), "field");
+        assert_eq!(set.rows.len(), 2);
+        assert!(
+            set.rows
+                .contains(&vec![Some("favorite color".into()), Some("green".into())])
+        );
+
+        let error = session.execute("HGET zsql:user").await.err().unwrap();
+        assert!(
+            error.to_string().contains("wrong number of arguments"),
+            "{error}"
+        );
+        session.execute("DEL zsql:user").await.unwrap();
+        // A blocking command waits (no reply timeout) until its run is dropped.
+        let blocked = tokio::time::timeout(
+            Duration::from_secs(1),
+            session.execute("BLPOP zsql:never 0"),
+        )
+        .await;
+        assert!(blocked.is_err(), "BLPOP returned instead of blocking");
     }
 }

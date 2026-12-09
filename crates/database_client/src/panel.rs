@@ -20,7 +20,7 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
     Cancel, Run, ToggleFocus,
-    connections::{self, Connection},
+    connections::{self, Connection, Engine},
     driver::{Canceller, Outcome, ResultSet, Session},
 };
 
@@ -35,7 +35,7 @@ pub struct DatabasePanel {
     active: Option<SharedString>,
     /// Open sessions by alias, with the settings they were opened from. A session is taken out
     /// while it runs a statement and put back when the statement ends.
-    sessions: HashMap<SharedString, (Connection, Session, Canceller)>,
+    sessions: HashMap<SharedString, (Connection, Session, Option<Canceller>)>,
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
@@ -51,7 +51,8 @@ pub(crate) struct QueryRun {
 
 pub(crate) enum RunState {
     Running {
-        /// `None` while connecting; cancelling then drops the task instead.
+        /// `None` while connecting, or for an engine that can't stop a command on the server
+        /// (Redis); cancelling then drops the task instead.
         canceller: Option<Canceller>,
         cancel_requested: bool,
         _task: Task<()>,
@@ -115,22 +116,44 @@ impl DatabasePanel {
         )
     }
 
-    pub fn run(&mut self, sql: String, cx: &mut Context<Self>) {
+    /// Runs `sql` from a `.redis` file (`redis`) or a SQL file. A file only runs against a
+    /// connection of its kind: the selected one if it fits, else the first that does.
+    pub fn run(&mut self, sql: String, redis: bool, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
         }
-        let Some(connection) = self
-            .connections
-            .iter()
-            .flatten()
-            .find(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+        let fits = |connection: &&Connection| (connection.driver == Engine::Redis) == redis;
+        let mut valid = self.connections.iter().flatten();
+        let Some(connection) = valid
+            .clone()
+            .find(|connection| {
+                fits(connection) && Some(connection.alias.as_str()) == self.active.as_deref()
+            })
+            .or_else(|| valid.find(fits))
             .cloned()
         else {
+            self.run = Some(QueryRun {
+                connection: SharedString::default(),
+                sql: sql.trim().to_string().into(),
+                started: Instant::now(),
+                state: RunState::Finished {
+                    elapsed: Duration::ZERO,
+                    result: Err(if redis {
+                        "No Redis connection is saved.".into()
+                    } else {
+                        "No SQL connection is saved.".into()
+                    }),
+                },
+            });
+            cx.notify();
             return;
         };
         let alias: SharedString = connection.alias.clone().into();
+        self.active = Some(alias.clone());
         let open = self.sessions.remove(&alias);
-        let canceller = open.as_ref().map(|(_, _, canceller)| canceller.clone());
+        let canceller = open
+            .as_ref()
+            .and_then(|(_, _, canceller)| canceller.clone());
 
         let task = cx.spawn({
             let alias = alias.clone();
@@ -200,13 +223,13 @@ impl DatabasePanel {
         cx.notify();
     }
 
-    fn connected(&mut self, connected: Canceller) {
+    fn connected(&mut self, connected: Option<Canceller>) {
         if let Some(QueryRun {
             state: RunState::Running { canceller, .. },
             ..
         }) = &mut self.run
         {
-            *canceller = Some(connected);
+            *canceller = connected;
         }
     }
 
@@ -252,7 +275,8 @@ impl DatabasePanel {
                 *cancel_requested = true;
                 Tokio::spawn_result(cx, canceller.clone().cancel()).detach_and_log_err(cx);
             }
-            // Still connecting: dropping the task abandons the connection attempt.
+            // Dropping the task abandons the connection attempt, or the Redis command and its
+            // connection.
             None => {
                 run.state = RunState::Cancelled {
                     elapsed: run.started.elapsed(),
@@ -369,7 +393,11 @@ impl DatabasePanel {
             } => v_flex()
                 .size_full()
                 .child(summary(
-                    format!("{rows} rows affected · {}", duration(*elapsed)),
+                    format!(
+                        "{rows} {} affected · {}",
+                        if *rows == 1 { "row" } else { "rows" },
+                        duration(*elapsed)
+                    ),
                     Color::Muted,
                 ))
                 .child(sql_preview(&run.sql, cx))
@@ -381,8 +409,9 @@ impl DatabasePanel {
                 .size_full()
                 .child(summary(
                     format!(
-                        "{} rows{} · {}",
+                        "{} {}{} · {}",
                         set.rows.len(),
+                        if set.rows.len() == 1 { "row" } else { "rows" },
                         if set.truncated {
                             " (first rows only)"
                         } else {
