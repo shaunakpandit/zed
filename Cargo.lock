@@ -4626,6 +4626,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "credentials_provider",
+ "db",
  "editor",
  "fs",
  "futures 0.3.34",
@@ -4648,6 +4649,7 @@ dependencies = [
  "ui",
  "ui_input",
  "url",
+ "util",
  "workspace",
  "zed_actions",
  "zed_credentials_provider",

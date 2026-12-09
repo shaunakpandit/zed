@@ -98,12 +98,13 @@ pub fn mysql_parts(dsn: &str) -> Result<Parts> {
     Ok(parts)
 }
 
-/// Builds go-sql-driver's format, without the password (that lives in the keychain).
+/// Builds go-sql-driver's format, with the password only if `parts` has one (it's kept out
+/// when the password lives in the keychain).
 pub fn mysql_dsn(parts: &Parts) -> String {
-    let user = if parts.user.is_empty() {
-        String::new()
-    } else {
-        format!("{}@", parts.user)
+    let user = match (&parts.password, parts.user.is_empty()) {
+        (Some(password), _) => format!("{}:{password}@", parts.user),
+        (None, false) => format!("{}@", parts.user),
+        (None, true) => String::new(),
     };
     let address = match &parts.socket {
         Some(socket) => format!("unix({socket})"),
@@ -230,7 +231,7 @@ pub fn postgres_parts(dsn: &str) -> Result<Parts> {
     Ok(parts)
 }
 
-/// Builds lib/pq's `key=value` format, without the password.
+/// Builds lib/pq's `key=value` format, with the password only if `parts` has one.
 pub fn postgres_dsn(parts: &Parts) -> String {
     let mut pairs = vec![
         format!("host={}", quote_value(&parts.host)),
@@ -238,6 +239,9 @@ pub fn postgres_dsn(parts: &Parts) -> String {
     ];
     if !parts.user.is_empty() {
         pairs.push(format!("user={}", quote_value(&parts.user)));
+    }
+    if let Some(password) = &parts.password {
+        pairs.push(format!("password={}", quote_value(password)));
     }
     if let Some(database) = &parts.database {
         pairs.push(format!("dbname={}", quote_value(database)));
@@ -317,15 +321,15 @@ pub fn redis_parts(dsn: &str) -> Result<Parts> {
     })
 }
 
-/// Builds a redis:// URL, without the password.
+/// Builds a redis:// URL, with the password only if `parts` has one.
 pub fn redis_dsn(parts: &Parts) -> String {
-    let user = if parts.user.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{}@",
-            percent_encoding::utf8_percent_encode(&parts.user, percent_encoding::NON_ALPHANUMERIC)
-        )
+    let encode = |text: &str| {
+        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let user = match (&parts.password, parts.user.is_empty()) {
+        (Some(password), _) => format!("{}:{}@", encode(&parts.user), encode(password)),
+        (None, false) => format!("{}@", encode(&parts.user)),
+        (None, true) => String::new(),
     };
     format!(
         "redis://{user}{}:{}/{}",
@@ -444,7 +448,7 @@ mod tests {
             ..parts.clone()
         };
         assert_eq!(
-            postgres_parts(&postgres_dsn(&parts)).unwrap(),
+            postgres_parts(&postgres_dsn(&without_password)).unwrap(),
             without_password
         );
         let mysql_parts_in = Parts {
@@ -461,12 +465,41 @@ mod tests {
             database: Some("2".into()),
             ssl_mode: None,
             params: Vec::new(),
-            ..without_password
+            ..without_password.clone()
         };
         assert_eq!(
             redis_parts(&redis_dsn(&redis_parts_in)).unwrap(),
             redis_parts_in
         );
-        assert!(!mysql_dsn(&parts).contains("secret"));
+        assert!(!mysql_dsn(&without_password).contains("secret"));
+    }
+
+    /// Saving the password in settings instead of the keychain: it reads back unchanged.
+    #[test]
+    fn built_dsns_keep_a_password_they_are_given() {
+        let parts = Parts {
+            user: "zsql".into(),
+            password: Some("p@ss w'rd:/".into()),
+            host: "db.local".into(),
+            port: Some(5432),
+            database: Some("shop".into()),
+            ..Parts::default()
+        };
+        assert_eq!(
+            postgres_parts(&postgres_dsn(&parts)).unwrap().password,
+            parts.password
+        );
+        assert_eq!(
+            redis_parts(&redis_dsn(&parts)).unwrap().password,
+            parts.password
+        );
+        let mysql_password = Parts {
+            password: Some("p@ss:w0rd".into()),
+            ..parts
+        };
+        assert_eq!(
+            mysql_parts(&mysql_dsn(&mysql_password)).unwrap().password,
+            mysql_password.password
+        );
     }
 }

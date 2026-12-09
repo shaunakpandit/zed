@@ -75,8 +75,8 @@ pub fn credentials_url(alias: &str) -> String {
     format!("zsql://{alias}")
 }
 
-/// The connection form's fields. The password goes to the keychain, never into the
-/// connection string in settings.
+/// The connection form's fields. The password goes to the keychain unless the connection keeps
+/// it in its connection string (in settings), by choice or because there's no keychain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectionFields {
     pub alias: String,
@@ -93,6 +93,8 @@ pub struct ConnectionFields {
     pub ssl_mode: Option<String>,
     pub params: Vec<(String, String)>,
     pub ssh_config: Option<serde_json::Value>,
+    /// The saved connection string holds the password, so editing keeps it there.
+    pub password_in_settings: bool,
 }
 
 impl ConnectionFields {
@@ -113,6 +115,7 @@ impl ConnectionFields {
             ssl_mode: None,
             params: Vec::new(),
             ssh_config: None,
+            password_in_settings: false,
         }
     }
 
@@ -140,6 +143,7 @@ impl ConnectionFields {
             .map(|port| port.to_string())
             .unwrap_or(fields.port);
         fields.user = parts.user;
+        fields.password_in_settings = parts.password.is_some();
         fields.password = parts.password.unwrap_or_default();
         fields.database = parts.database.unwrap_or_default();
         fields.require_tls = parts.ssl_mode.as_deref().is_some_and(requires_tls);
@@ -148,8 +152,9 @@ impl ConnectionFields {
         Ok(fields)
     }
 
-    /// The connection to save: its connection string has no password.
-    pub fn to_connection(&self) -> anyhow::Result<Connection> {
+    /// The connection to save; its connection string holds the password only with
+    /// `include_password` (otherwise the password belongs in the keychain).
+    pub fn to_connection(&self, include_password: bool) -> anyhow::Result<Connection> {
         let alias = self.alias.trim();
         if alias.is_empty() {
             anyhow::bail!("Give the connection a name");
@@ -172,7 +177,8 @@ impl ConnectionFields {
             };
             let parts = dsn::Parts {
                 user: self.user.trim().to_string(),
-                password: None,
+                password: (include_password && !self.password.is_empty())
+                    .then(|| self.password.clone()),
                 host: self.host.trim().to_string(),
                 port,
                 socket: None,
@@ -298,12 +304,13 @@ mod tests {
             ("db.local", "5433")
         );
         assert!(fields.require_tls);
-        let resaved = fields.to_connection().unwrap();
+        let resaved = fields.to_connection(false).unwrap();
         assert!(!resaved.data_source_name.contains("secret"));
         assert_eq!(
             ConnectionFields::from_connection(&resaved).unwrap(),
             ConnectionFields {
                 password: String::new(),
+                password_in_settings: false,
                 ..fields
             }
         );
@@ -313,7 +320,7 @@ mod tests {
             fields.alias = "x".into();
             fields.user = "u".into();
             fields.database = "1".into();
-            let connection = fields.to_connection().unwrap();
+            let connection = fields.to_connection(false).unwrap();
             assert_eq!(
                 ConnectionFields::from_connection(&connection).unwrap(),
                 fields
@@ -326,7 +333,7 @@ mod tests {
         let mut fields = ConnectionFields::new(Engine::MySql);
         assert!(
             fields
-                .to_connection()
+                .to_connection(false)
                 .unwrap_err()
                 .to_string()
                 .contains("name")
@@ -335,7 +342,7 @@ mod tests {
         fields.port = "99999".into();
         assert!(
             fields
-                .to_connection()
+                .to_connection(false)
                 .unwrap_err()
                 .to_string()
                 .contains("port")
@@ -344,7 +351,7 @@ mod tests {
         sqlite.alias = "notes".into();
         assert!(
             sqlite
-                .to_connection()
+                .to_connection(false)
                 .unwrap_err()
                 .to_string()
                 .contains("file")

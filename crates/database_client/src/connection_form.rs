@@ -1,12 +1,15 @@
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use fs::Fs;
 use gpui::{Entity, SharedString, Task, WeakEntity};
 use gpui_tokio::Tokio;
 use serde_json::{Value, json};
 use ui::{Checkbox, ToggleState, prelude::*};
 use ui_input::InputField;
+use workspace::notifications::{
+    NotificationId, show_app_notification, simple_message_notification::MessageNotification,
+};
 
 use crate::{
     connections::{Connection, ConnectionFields, Engine, credentials_url},
@@ -24,6 +27,8 @@ pub struct ConnectionForm {
     editing: Option<String>,
     engine: Engine,
     require_tls: bool,
+    /// Save the password in the system keychain (the default) rather than in settings.
+    keep_in_keychain: bool,
     alias: Entity<InputField>,
     path: Entity<InputField>,
     host: Entity<InputField>,
@@ -63,6 +68,7 @@ impl ConnectionForm {
             editing,
             engine: fields.engine,
             require_tls: fields.require_tls,
+            keep_in_keychain: !fields.password_in_settings,
             alias,
             path,
             host,
@@ -111,7 +117,7 @@ impl ConnectionForm {
     /// Connects with what the form says and runs a trivial query.
     fn test(&mut self, cx: &mut Context<Self>) {
         let fields = self.fields(cx);
-        let connection = match fields.to_connection() {
+        let connection = match fields.to_connection(false) {
             Ok(connection) => connection,
             Err(error) => return self.show(Err(error), cx),
         };
@@ -157,7 +163,7 @@ impl ConnectionForm {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let fields = self.fields(cx);
-        let connection = match fields.to_connection() {
+        let connection = match fields.to_connection(false) {
             Ok(connection) => connection,
             Err(error) => return self.show(Err(error), cx),
         };
@@ -176,38 +182,58 @@ impl ConnectionForm {
                 cx,
             );
         }
+        let keep_in_keychain = self.keep_in_keychain && fields.engine != Engine::Sqlite;
         let credentials = zed_credentials_provider::global(cx);
         let fs = <dyn Fs>::global(cx);
         let editing = self.editing.clone();
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                let url = credentials_url(&connection.alias);
-                let renamed_from = editing.as_ref().filter(|old| **old != connection.alias);
-                // Deleting a missing keychain entry is an error on macOS and Windows, so look first.
-                let saved_under_old_name = match renamed_from {
-                    Some(old) => credentials
-                        .read_credentials(&credentials_url(old), cx)
+                // The keychain entry of the connection being edited, under its old name if it's
+                // being renamed. Deleting a missing entry is an error on macOS and Windows, so
+                // only what this finds gets deleted.
+                let saved = match &editing {
+                    Some(name) => credentials
+                        .read_credentials(&credentials_url(name), cx)
                         .await?
                         .map(|(_, password)| password),
                     None => None,
                 };
                 let password = if fields.password.is_empty() {
-                    // Keep the saved password under the new name.
-                    saved_under_old_name.clone()
+                    saved.clone().and_then(|password| String::from_utf8(password).ok())
                 } else {
-                    Some(fields.password.into_bytes())
+                    Some(fields.password.clone())
                 };
-                if let Some(password) = password {
-                    credentials
-                        .write_credentials(&url, &fields.user, &password, cx)
-                        .await
-                        .context("saving the password to the keychain")?;
+                let with_password = |password: Option<String>| ConnectionFields {
+                    password: password.unwrap_or_default(),
+                    ..fields.clone()
+                };
+
+                let mut connection = connection.clone();
+                let mut no_keychain = None;
+                if keep_in_keychain {
+                    if let Some(password) = &password {
+                        let url = credentials_url(&connection.alias);
+                        if let Err(error) = credentials
+                            .write_credentials(&url, &fields.user, password.as_bytes(), cx)
+                            .await
+                        {
+                            // No usable keychain (say, Linux without a Secret Service): keep the
+                            // password in settings rather than lose it.
+                            connection = with_password(Some(password.clone())).to_connection(true)?;
+                            no_keychain = Some(error);
+                        }
+                    }
+                } else {
+                    connection = with_password(password).to_connection(true)?;
                 }
-                if let (Some(old), Some(_)) = (renamed_from, &saved_under_old_name) {
-                    credentials
-                        .delete_credentials(&credentials_url(old), cx)
-                        .await?;
+                let password_in_keychain = keep_in_keychain && no_keychain.is_none();
+                let renamed = editing.as_deref().is_some_and(|old| old != connection.alias);
+                if let (Some(old), Some(_)) = (&editing, &saved)
+                    && (renamed || !password_in_keychain)
+                {
+                    credentials.delete_credentials(&credentials_url(old), cx).await?;
                 }
+
                 cx.update(|cx| {
                     let connection = connection.clone();
                     settings::update_settings_file(fs, cx, move |settings, _| {
@@ -215,11 +241,23 @@ impl ConnectionForm {
                         edit_connections(settings, |list| upsert(list, &replace, &connection));
                     })
                 });
-                anyhow::Ok(connection.alias)
+                anyhow::Ok((connection.alias, no_keychain))
             }
             .await;
             match result {
-                Ok(alias) => {
+                Ok((alias, no_keychain)) => {
+                    if let Some(error) = no_keychain {
+                        let message = format!(
+                            "The system keychain isn't available ({error:#}), so the password for {alias} is saved in settings.json in plain text."
+                        );
+                        cx.update(|cx| {
+                            show_app_notification(
+                                NotificationId::unique::<ConnectionForm>(),
+                                cx,
+                                move |cx| cx.new(|cx| MessageNotification::new(message.clone(), cx)),
+                            )
+                        });
+                    }
                     if let Some(panel) = this.update(cx, |this, _| this.panel.clone()).ok() {
                         panel
                             .update(cx, |panel, cx| panel.close_form(Some(alias), cx))
@@ -378,6 +416,25 @@ impl Render for ConnectionForm {
             .child(
                 h_flex()
                     .gap_1()
+                    .when(engine != Engine::Sqlite, |row| {
+                        row.child(
+                            Checkbox::new(
+                                "keep-in-keychain",
+                                if self.keep_in_keychain {
+                                    ToggleState::Selected
+                                } else {
+                                    ToggleState::Unselected
+                                },
+                            )
+                            .label("Password in keychain")
+                            .on_click(cx.listener(
+                                |this, state: &ToggleState, _, cx| {
+                                    this.keep_in_keychain = *state == ToggleState::Selected;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
                     .when(engine == Engine::Postgres, |row| {
                         row.child(
                             Checkbox::new(

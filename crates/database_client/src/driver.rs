@@ -41,7 +41,7 @@ pub enum Outcome {
 }
 
 /// The database and schema a connection runs in; `None` is the connection string's default.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub database: Option<String>,
     pub schema: Option<String>,

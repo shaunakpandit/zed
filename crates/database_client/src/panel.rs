@@ -6,6 +6,7 @@ use std::{
 };
 
 use credentials_provider::CredentialsProvider;
+use db::kvp::KeyValueStore;
 use gpui::{
     AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window,
@@ -19,6 +20,7 @@ use ui::{
     ColumnWidthConfig, CommonAnimationExt as _, KeyBinding, ListItem, ResizableColumnsState, Table,
     TableInteractionState, TableResizeBehavior, UncheckedTableRow, prelude::*,
 };
+use util::ResultExt as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
@@ -55,7 +57,16 @@ pub struct DatabasePanel {
     explorer: HashMap<SharedString, Explored>,
     expanded_tables: HashSet<(SharedString, String)>,
     lsp_store: Entity<LspStore>,
+    /// Where this project's active connection and targets are kept between sessions.
+    state_key: Option<String>,
     _subscriptions: [Subscription; 2],
+}
+
+/// What the panel remembers per project (Zed workspace).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedState {
+    active: Option<String>,
+    targets: HashMap<String, Target>,
 }
 
 enum Explored {
@@ -107,7 +118,11 @@ pub(crate) enum RunState {
 }
 
 impl DatabasePanel {
-    pub fn new(lsp_store: Entity<LspStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        lsp_store: Entity<LspStore>,
+        state_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             position: DockPosition::Bottom,
@@ -144,9 +159,50 @@ impl DatabasePanel {
                 }),
             ],
             lsp_store,
+            state_key,
         };
         this.reload_connections(cx);
+        this.restore_state(cx);
         this
+    }
+
+    fn restore_state(&mut self, cx: &App) {
+        let Some(key) = &self.state_key else { return };
+        let saved = KeyValueStore::global(cx)
+            .read_kvp(key)
+            .log_err()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<SavedState>(&json).log_err())
+            .unwrap_or_default();
+        self.targets = saved
+            .targets
+            .into_iter()
+            .map(|(alias, target)| (alias.into(), target))
+            .collect();
+        // Settings may not be loaded yet; reload_connections drops it if it no longer exists.
+        if let Some(alias) = saved.active {
+            self.active = Some(alias.into());
+        }
+    }
+
+    fn save_state(&self, cx: &App) {
+        let Some(key) = self.state_key.clone() else {
+            return;
+        };
+        let state = SavedState {
+            active: self.active.as_ref().map(|alias| alias.to_string()),
+            targets: self
+                .targets
+                .iter()
+                .map(|(alias, target)| (alias.to_string(), target.clone()))
+                .collect(),
+        };
+        let Some(json) = serde_json::to_string(&state).log_err() else {
+            return;
+        };
+        let kvp = KeyValueStore::global(cx);
+        cx.background_spawn(async move { kvp.write_kvp(key, json).await })
+            .detach_and_log_err(cx);
     }
 
     fn reload_connections(&mut self, cx: &App) {
@@ -256,6 +312,7 @@ impl DatabasePanel {
         }
         self.active = Some(alias);
         self.sync_completion(cx);
+        self.save_state(cx);
     }
 
     /// Sends the active connection and database to every running zsql language server. Redis
@@ -315,12 +372,14 @@ impl DatabasePanel {
         );
         self.sync_completion(cx);
         self.refresh_explorer(&alias, cx);
+        self.save_state(cx);
         cx.notify();
     }
 
     pub fn select_schema(&mut self, alias: SharedString, schema: String, cx: &mut Context<Self>) {
         self.targets.entry(alias.clone()).or_default().schema = Some(schema);
         self.refresh_explorer(&alias, cx);
+        self.save_state(cx);
         cx.notify();
     }
 
