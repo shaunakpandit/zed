@@ -785,6 +785,8 @@ impl BufferSerialization {
 }
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
+pub type GutterIconRenderer = Box<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
 pub trait Addon: 'static {
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
 
@@ -810,6 +812,12 @@ pub trait Addon: 'static {
 
     fn override_status_for_buffer_id(&self, _: BufferId, _: &App) -> Option<FileStatus> {
         None
+    }
+
+    /// Icons drawn in the gutter beside the line of each anchor, where a breakpoint would go. A
+    /// run indicator, breakpoint or bookmark on the same line hides the icon.
+    fn gutter_icons(&self) -> Vec<(Anchor, GutterIconRenderer)> {
+        Vec::new()
     }
 
     fn to_any(&self) -> &dyn std::any::Any;

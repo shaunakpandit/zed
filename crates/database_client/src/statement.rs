@@ -33,6 +33,27 @@ pub fn block_at(text: &str, cursor: usize) -> Range<usize> {
     start..end
 }
 
+/// Where each statement in `range` starts: the first line of each block of lines, and a line
+/// after one that ends with `;`.
+pub fn starts(text: &str, range: Range<usize>) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut after_end = true;
+    let mut offset = range.start;
+    for line in text[range].split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            after_end = true;
+        } else {
+            if after_end {
+                starts.push(offset + line.len() - line.trim_start().len());
+            }
+            after_end = trimmed.ends_with(';');
+        }
+        offset += line.len();
+    }
+    starts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +74,18 @@ mod tests {
             "select title\nfrom notes\nwhere id = 2;"
         );
         assert_eq!(block(text, text.len()), "delete from notes;");
+    }
+
+    #[test]
+    fn finds_each_statement_start() {
+        let text = "select 1;\nselect 2;\n\n  select 3\n  from t;\nselect 4";
+        let lines: Vec<&str> = starts(text, 0..text.len())
+            .into_iter()
+            .map(|start| text[start..].lines().next().unwrap_or(""))
+            .collect();
+        assert_eq!(lines, ["select 1;", "select 2;", "select 3", "select 4"]);
+        let from = text.find("select 2").unwrap();
+        assert_eq!(starts(text, from..text.len()).first(), Some(&from));
     }
 
     #[test]

@@ -28,6 +28,7 @@ use crate::{
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
     driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
+    run_marks::{Mark, Statements},
 };
 
 pub struct DatabasePanel {
@@ -84,6 +85,8 @@ pub(crate) struct QueryRun {
     sql: SharedString,
     pub(crate) started: Instant,
     pub(crate) state: RunState,
+    /// Where the SQL came from, to mark it in the gutter.
+    statements: Option<Statements>,
 }
 
 pub(crate) enum RunState {
@@ -421,7 +424,13 @@ impl DatabasePanel {
 
     /// Runs `sql` from a `.redis` file (`redis`) or a SQL file. A file only runs against a
     /// connection of its kind: the selected one if it fits, else the first that does.
-    pub fn run(&mut self, sql: String, redis: bool, cx: &mut Context<Self>) {
+    pub fn run(
+        &mut self,
+        sql: String,
+        redis: bool,
+        statements: Option<Statements>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_running() {
             return;
         }
@@ -437,6 +446,9 @@ impl DatabasePanel {
             redis,
         )
         .cloned() else {
+            if let Some(statements) = &statements {
+                statements.mark(Some(Mark::Failed), cx);
+            }
             self.run = Some(QueryRun {
                 connection: SharedString::default(),
                 sql: sql.trim().to_string().into(),
@@ -449,6 +461,7 @@ impl DatabasePanel {
                         "No SQL connection is saved.".into()
                     }),
                 },
+                statements,
             });
             cx.notify();
             return;
@@ -532,6 +545,9 @@ impl DatabasePanel {
                 }
             }
         });
+        if let Some(statements) = &statements {
+            statements.mark(Some(Mark::Running), cx);
+        }
         self.run = Some(QueryRun {
             connection: alias,
             sql: sql.trim().to_string().into(),
@@ -542,6 +558,7 @@ impl DatabasePanel {
                 _task: task,
                 _ticker: ticker,
             },
+            statements,
         });
         cx.notify();
     }
@@ -583,6 +600,16 @@ impl DatabasePanel {
             }
             RunState::Finished { elapsed, result }
         };
+        if let Some(statements) = &run.statements {
+            statements.mark(
+                match &run.state {
+                    RunState::Finished { result: Ok(_), .. } => Some(Mark::Ran),
+                    RunState::Finished { result: Err(_), .. } => Some(Mark::Failed),
+                    RunState::Running { .. } | RunState::Cancelled { .. } => None,
+                },
+                cx,
+            );
+        }
         if let Some(alias) = schema_changed {
             self.refresh_explorer(&alias, cx);
             // Switching connections reconnects sqls, which is how it rebuilds the table list
@@ -613,6 +640,9 @@ impl DatabasePanel {
             None => {
                 run.state = RunState::Cancelled {
                     elapsed: run.started.elapsed(),
+                };
+                if let Some(statements) = &run.statements {
+                    statements.mark(None, cx);
                 }
             }
         }
@@ -846,7 +876,7 @@ impl DatabasePanel {
             return;
         }
         self.set_active(alias, cx);
-        self.run(format!("select * from {quoted} limit 100"), false, cx);
+        self.run(format!("select * from {quoted} limit 100"), false, None, cx);
     }
 
     /// `connection ▸ database ▸ schema`, each opening its picker.
