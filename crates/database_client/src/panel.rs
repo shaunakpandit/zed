@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -7,8 +7,9 @@ use std::{
 
 use credentials_provider::CredentialsProvider;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, App, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window, px,
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window,
+    px,
 };
 use gpui_tokio::Tokio;
 use lsp::LanguageServerName;
@@ -24,7 +25,7 @@ use crate::{
     Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
-    driver::{Canceller, Outcome, ResultSet, Session, Target},
+    driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
 };
 
 /// The zsql extension's language server, whose settings hold the saved connections.
@@ -46,8 +47,17 @@ pub struct DatabasePanel {
     column_widths: Entity<ResizableColumnsState>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
+    /// The schema explorer's tables for each expanded connection.
+    explorer: HashMap<SharedString, Explored>,
+    expanded_tables: HashSet<(SharedString, String)>,
     lsp_store: Entity<LspStore>,
     _subscriptions: [Subscription; 2],
+}
+
+enum Explored {
+    Loading { _task: Task<()> },
+    Loaded(Vec<TableSchema>),
+    Failed(String),
 }
 
 /// Tells the zsql extension's language server (zed-db's proxy in front of sqls) which
@@ -106,6 +116,8 @@ impl DatabasePanel {
             column_widths: cx
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
             form: None,
+            explorer: HashMap::default(),
+            expanded_tables: HashSet::default(),
             _subscriptions: [
                 cx.observe_global::<SettingsStore>(|this, cx| {
                     this.reload_connections(cx);
@@ -263,18 +275,20 @@ impl DatabasePanel {
         cx: &mut Context<Self>,
     ) {
         self.targets.insert(
-            alias,
+            alias.clone(),
             Target {
                 database: Some(database),
                 schema: None,
             },
         );
         self.sync_completion(cx);
+        self.refresh_explorer(&alias, cx);
         cx.notify();
     }
 
     pub fn select_schema(&mut self, alias: SharedString, schema: String, cx: &mut Context<Self>) {
-        self.targets.entry(alias).or_default().schema = Some(schema);
+        self.targets.entry(alias.clone()).or_default().schema = Some(schema);
+        self.refresh_explorer(&alias, cx);
         cx.notify();
     }
 
@@ -450,6 +464,8 @@ impl DatabasePanel {
             return;
         };
         let elapsed = run.started.elapsed();
+        let schema_changed =
+            (result.is_ok() && changes_schema(&run.sql)).then(|| run.connection.clone());
         run.state = if cancel_requested {
             RunState::Cancelled { elapsed }
         } else {
@@ -464,6 +480,9 @@ impl DatabasePanel {
             }
             RunState::Finished { elapsed, result }
         };
+        if let Some(alias) = schema_changed {
+            self.refresh_explorer(&alias, cx);
+        }
         cx.notify();
     }
 
@@ -496,54 +515,31 @@ impl DatabasePanel {
 
     fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .w(px(200.))
+            .id("connections")
+            .w(px(220.))
             .h_full()
             .p_1()
+            .overflow_y_scroll()
             .border_r_1()
             .border_color(cx.theme().colors().border_variant)
             .children(
-                self.connections
-                    .iter()
-                    .enumerate()
-                    .map(|(index, connection)| match connection {
-                        Ok(connection) => {
-                            let alias: SharedString = connection.alias.clone().into();
+                self.connections.iter().enumerate().flat_map(
+                    |(index, connection)| match connection {
+                        Ok(connection) => self.render_connection(index, connection, cx),
+                        Err(error) => vec![
                             ListItem::new(("connection", index))
-                                .toggle_state(self.active.as_ref() == Some(&alias))
-                                .start_slot(Icon::new(IconName::DatabaseZap).color(Color::Muted))
+                                .indent_level(1)
+                                .start_slot(Icon::new(IconName::Warning).color(Color::Error))
                                 .child(
-                                    h_flex().gap_2().child(Label::new(alias.clone())).child(
-                                        Label::new(connection.driver.label())
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    ),
+                                    Label::new(error.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error),
                                 )
-                                .end_slot_on_hover(
-                                    IconButton::new(("edit-connection", index), IconName::Pencil)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(ui::Tooltip::text("Edit Connection"))
-                                        .on_click(cx.listener({
-                                            let alias = alias.clone();
-                                            move |this, _, window, cx| {
-                                                this.open_form(Some(alias.to_string()), window, cx)
-                                            }
-                                        })),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_connection(alias.clone(), cx)
-                                }))
-                                .into_any_element()
-                        }
-                        Err(error) => ListItem::new(("connection", index))
-                            .start_slot(Icon::new(IconName::Warning).color(Color::Error))
-                            .child(
-                                Label::new(error.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Error),
-                            )
-                            .tooltip(ui::Tooltip::text(error.clone()))
-                            .into_any_element(),
-                    }),
+                                .tooltip(ui::Tooltip::text(error.clone()))
+                                .into_any_element(),
+                        ],
+                    },
+                ),
             )
             .child(
                 Button::new("new-connection", "New Connection")
@@ -551,6 +547,197 @@ impl DatabasePanel {
                     .label_size(LabelSize::Small)
                     .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
             )
+    }
+
+    /// A connection's row and, when it's expanded, its tables and their columns.
+    fn render_connection(
+        &self,
+        index: usize,
+        connection: &Connection,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let alias: SharedString = connection.alias.clone().into();
+        let explored = self.explorer.get(&alias);
+        let mut rows = vec![
+            // Indented one level: the disclosure arrow sits left of the row's content.
+            ListItem::new(("connection", index))
+                .indent_level(1)
+                .always_show_disclosure_icon(true)
+                .toggle_state(self.active.as_ref() == Some(&alias))
+                .when(connection.driver != Engine::Redis, |item| {
+                    item.toggle(explored.is_some()).on_toggle(cx.listener({
+                        let alias = alias.clone();
+                        move |this, _, _, cx| this.toggle_explorer(alias.clone(), cx)
+                    }))
+                })
+                .start_slot(Icon::new(IconName::DatabaseZap).color(Color::Muted))
+                .child(
+                    h_flex().gap_2().child(Label::new(alias.clone())).child(
+                        Label::new(connection.driver.label())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+                .end_slot_on_hover(
+                    IconButton::new(("edit-connection", index), IconName::Pencil)
+                        .icon_size(IconSize::Small)
+                        .tooltip(ui::Tooltip::text("Edit Connection"))
+                        .on_click(cx.listener({
+                            let alias = alias.clone();
+                            move |this, _, window, cx| {
+                                this.open_form(Some(alias.to_string()), window, cx)
+                            }
+                        })),
+                )
+                .on_click(cx.listener({
+                    let alias = alias.clone();
+                    move |this, _, _, cx| this.select_connection(alias.clone(), cx)
+                }))
+                .into_any_element(),
+        ];
+        let note = |text: String, color: Color| {
+            ListItem::new(SharedString::from(format!("explorer-{alias}-note")))
+                .indent_level(2)
+                .child(Label::new(text).size(LabelSize::Small).color(color))
+                .into_any_element()
+        };
+        match explored {
+            None => {}
+            Some(Explored::Loading { .. }) => rows.push(note("Loading…".into(), Color::Muted)),
+            Some(Explored::Failed(error)) => rows.push(note(error.clone(), Color::Error)),
+            Some(Explored::Loaded(tables)) if tables.is_empty() => {
+                rows.push(note("No tables".into(), Color::Muted))
+            }
+            Some(Explored::Loaded(tables)) => {
+                for table in tables {
+                    let key = (alias.clone(), table.name.clone());
+                    let expanded = self.expanded_tables.contains(&key);
+                    rows.push(
+                        ListItem::new(SharedString::from(format!("table-{alias}-{}", table.name)))
+                            .indent_level(2)
+                            .always_show_disclosure_icon(true)
+                            .toggle(expanded)
+                            .on_toggle(cx.listener({
+                                let key = key.clone();
+                                move |this, _, _, cx| this.toggle_table(key.clone(), cx)
+                            }))
+                            .start_slot(Icon::new(IconName::Table).color(Color::Muted))
+                            .child(Label::new(table.name.clone()).size(LabelSize::Small))
+                            .tooltip(ui::Tooltip::text("Double-click to show the first 100 rows"))
+                            // Like DataGrip: the arrow expands, a double-click opens the data.
+                            .on_click(cx.listener({
+                                let key = key.clone();
+                                move |this, event: &ClickEvent, _, cx| {
+                                    if event.click_count() > 1 {
+                                        this.preview_table(key.0.clone(), &key.1, cx)
+                                    }
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                    if expanded {
+                        rows.extend(table.columns.iter().map(|(name, column_type)| {
+                            ListItem::new(SharedString::from(format!(
+                                "column-{alias}-{}-{name}",
+                                table.name
+                            )))
+                            .indent_level(3)
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(Label::new(name.clone()).size(LabelSize::Small))
+                                    .child(
+                                        Label::new(column_type.clone())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                            )
+                            .into_any_element()
+                        }));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn toggle_explorer(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        if self.explorer.remove(&alias).is_none() {
+            self.load_explorer(alias, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_table(&mut self, key: (SharedString, String), cx: &mut Context<Self>) {
+        if !self.expanded_tables.remove(&key) {
+            self.expanded_tables.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Loads a connection's tables for its current target, from a short-lived connection.
+    fn load_explorer(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        let Some(connection) = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let target = self.target(&alias);
+        let credentials = zed_credentials_provider::global(cx);
+        let task = cx.spawn({
+            let alias = alias.clone();
+            async move |this, cx| {
+                let tables = async {
+                    let (mut session, _) =
+                        open_session(connection, target, credentials, cx).await?;
+                    Tokio::spawn_result(cx, async move { session.tables().await }).await
+                }
+                .await;
+                this.update(cx, |this, cx| {
+                    if this.explorer.contains_key(&alias) {
+                        this.explorer.insert(
+                            alias,
+                            match tables {
+                                Ok(tables) => Explored::Loaded(tables),
+                                Err(error) => Explored::Failed(format!("{error:#}")),
+                            },
+                        );
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        });
+        self.explorer
+            .insert(alias, Explored::Loading { _task: task });
+    }
+
+    /// Reloads an expanded connection's tables, after its target or schema changed.
+    fn refresh_explorer(&mut self, alias: &SharedString, cx: &mut Context<Self>) {
+        if self.explorer.contains_key(alias) {
+            self.load_explorer(alias.clone(), cx);
+        }
+    }
+
+    fn preview_table(&mut self, alias: SharedString, table: &str, cx: &mut Context<Self>) {
+        let Some(connection) = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+        else {
+            return;
+        };
+        let quoted = match connection.driver {
+            Engine::MySql => format!("`{}`", table.replace('`', "``")),
+            _ => format!("\"{}\"", table.replace('"', "\"\"")),
+        };
+        self.active = Some(alias);
+        self.run(format!("select * from {quoted} limit 100"), false, cx);
     }
 
     /// `connection ▸ database ▸ schema`, each opening its picker.
@@ -780,6 +967,17 @@ impl DatabasePanel {
             })
             .collect()
     }
+}
+
+/// Whether a statement may have added, changed or removed tables, so the explorer reloads.
+/// shortcut: matches keywords anywhere, so a keyword inside a string reloads needlessly.
+fn changes_schema(sql: &str) -> bool {
+    sql.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| {
+            ["create", "alter", "drop", "rename"]
+                .iter()
+                .any(|kw| word.eq_ignore_ascii_case(kw))
+        })
 }
 
 /// Connects with the password saved in the keychain for this connection, if there is one.

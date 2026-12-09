@@ -45,6 +45,13 @@ pub struct Target {
     pub schema: Option<String>,
 }
 
+/// A table or view in the explorer, with its columns as (name, type).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<(String, String)>,
+}
+
 /// An open connection, kept between runs so session state (attached databases, settings) lasts.
 pub enum Session {
     Sqlite(SqliteConnection),
@@ -231,6 +238,44 @@ impl Session {
             ),
             _ => bail!("Only PostgreSQL has schemas separate from databases"),
         }
+    }
+
+    /// Tables and views of the current database (and, for PostgreSQL, schema), with columns.
+    pub async fn tables(&mut self) -> Result<Vec<TableSchema>> {
+        let sql = match self {
+            Session::Sqlite(_) => {
+                "select m.name, p.name, p.type from sqlite_master m join pragma_table_info(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid"
+            }
+            Session::MySql(_) => {
+                "select table_name, column_name, column_type from information_schema.columns where table_schema = database() order by table_name, ordinal_position"
+            }
+            Session::Postgres(_) => {
+                "select table_name, column_name, data_type from information_schema.columns where table_schema = current_schema() order by table_name, ordinal_position"
+            }
+            Session::Redis(_) => bail!("Redis has keys, not tables"),
+        };
+        let Outcome::Rows(set) = self.execute(sql).await? else {
+            return Ok(Vec::new());
+        };
+        let mut tables: Vec<TableSchema> = Vec::new();
+        for row in set.rows {
+            let mut cells = row
+                .into_iter()
+                .map(|cell| cell.map(|text| text.to_string()).unwrap_or_default());
+            let (Some(table), Some(column), Some(column_type)) =
+                (cells.next(), cells.next(), cells.next())
+            else {
+                continue;
+            };
+            match tables.last_mut() {
+                Some(last) if last.name == table => last.columns.push((column, column_type)),
+                _ => tables.push(TableSchema {
+                    name: table,
+                    columns: vec![(column, column_type)],
+                }),
+            }
+        }
+        Ok(tables)
     }
 
     pub async fn execute(&mut self, sql: &str) -> Result<Outcome> {
@@ -714,5 +759,58 @@ mod tests {
             .unwrap();
         assert!(session.databases().await.is_err());
         assert!(session.schemas().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_tables_with_columns() {
+        let (_dir, connection) = notes_db();
+        let (mut session, _) = Session::connect(&connection, &Target::default(), None)
+            .await
+            .unwrap();
+        session
+            .execute("create table notes (id integer, title text); create view titles as select title from notes; create table tags (name text)")
+            .await
+            .unwrap();
+        let tables = session.tables().await.unwrap();
+        let names: Vec<_> = tables.iter().map(|table| table.name.as_str()).collect();
+        assert_eq!(names, ["notes", "tags", "titles"]);
+        assert_eq!(
+            tables[0].columns,
+            [
+                ("id".to_string(), "INTEGER".to_string()),
+                ("title".to_string(), "TEXT".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn server_tables() {
+        for (var, engine) in [
+            ("ZSQL_TEST_MYSQL", Engine::MySql),
+            ("ZSQL_TEST_POSTGRES", Engine::Postgres),
+        ] {
+            let Some(connection) = server(var, engine) else {
+                continue;
+            };
+            let (mut session, _) = Session::connect(&connection, &Target::default(), None)
+                .await
+                .unwrap();
+            session
+                .execute("drop table if exists zsql_explored; create table zsql_explored (id int, label varchar(10))")
+                .await
+                .unwrap();
+            let tables = session.tables().await.unwrap();
+            let table = tables
+                .iter()
+                .find(|table| table.name == "zsql_explored")
+                .unwrap();
+            let columns: Vec<_> = table
+                .columns
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(columns, ["id", "label"], "{engine:?}");
+            session.execute("drop table zsql_explored").await.unwrap();
+        }
     }
 }
