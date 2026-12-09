@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_tokio::Tokio;
 use lsp::LanguageServerName;
-use project::project_settings::ProjectSettings;
+use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
 use settings::{Settings, SettingsStore};
 use ui::{
     ColumnWidthConfig, CommonAnimationExt as _, KeyBinding, ListItem, ResizableColumnsState, Table,
@@ -46,7 +46,18 @@ pub struct DatabasePanel {
     column_widths: Entity<ResizableColumnsState>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
-    _settings: Subscription,
+    lsp_store: Entity<LspStore>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Tells the zsql extension's language server (zed-db's proxy in front of sqls) which
+/// connection and database the panel runs against, with that connection's keychain password,
+/// so completion follows the panel.
+enum ZsqlSession {}
+
+impl lsp::notification::Notification for ZsqlSession {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "zsql/session";
 }
 
 struct OpenSession {
@@ -82,7 +93,7 @@ pub(crate) enum RunState {
 }
 
 impl DatabasePanel {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(lsp_store: Entity<LspStore>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             position: DockPosition::Bottom,
@@ -95,10 +106,21 @@ impl DatabasePanel {
             column_widths: cx
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
             form: None,
-            _settings: cx.observe_global::<SettingsStore>(|this, cx| {
-                this.reload_connections(cx);
-                cx.notify();
-            }),
+            _subscriptions: [
+                cx.observe_global::<SettingsStore>(|this, cx| {
+                    this.reload_connections(cx);
+                    this.sync_completion(cx);
+                    cx.notify();
+                }),
+                cx.subscribe(&lsp_store, |this, _, event, cx| {
+                    if let LspStoreEvent::LanguageServerAdded(_, name, _) = event
+                        && *name == ZSQL
+                    {
+                        this.sync_completion(cx);
+                    }
+                }),
+            ],
+            lsp_store,
         };
         this.reload_connections(cx);
         this
@@ -181,13 +203,56 @@ impl DatabasePanel {
             // Its password may have changed.
             self.sessions.remove(alias.as_str());
             self.active = Some(alias.into());
+            self.sync_completion(cx);
         }
         cx.notify();
     }
 
     pub fn select_connection(&mut self, alias: SharedString, cx: &mut Context<Self>) {
         self.active = Some(alias);
+        self.sync_completion(cx);
         cx.notify();
+    }
+
+    /// Sends the active connection and database to every running zsql language server. Redis
+    /// isn't an sqls connection, so it leaves completion where it was.
+    fn sync_completion(&self, cx: &mut Context<Self>) {
+        let Some(connection) = self.active_connection() else {
+            return;
+        };
+        if connection.driver == Engine::Redis {
+            return;
+        }
+        let servers: Vec<_> = {
+            let lsp_store = self.lsp_store.read(cx);
+            lsp_store
+                .language_server_statuses()
+                .filter(|(_, status)| status.name == ZSQL)
+                .filter_map(|(id, _)| lsp_store.language_server_for_id(id))
+                .collect()
+        };
+        if servers.is_empty() {
+            return;
+        }
+        let alias = connection.alias.clone();
+        let database = self.target(&alias).database.unwrap_or_default();
+        let credentials = zed_credentials_provider::global(cx);
+        cx.spawn(async move |_, cx| {
+            let password = credentials
+                .read_credentials(&connections::credentials_url(&alias), cx)
+                .await?
+                .map(|(_, password)| String::from_utf8(password))
+                .transpose()?;
+            let mut session = serde_json::json!({ "connection": alias, "database": database });
+            if let Some(password) = password {
+                session["password"] = password.into();
+            }
+            for server in servers {
+                server.notify::<ZsqlSession>(session.clone())?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Picking a database clears the schema, which belongs to the previous database.
@@ -204,6 +269,7 @@ impl DatabasePanel {
                 schema: None,
             },
         );
+        self.sync_completion(cx);
         cx.notify();
     }
 
@@ -280,7 +346,10 @@ impl DatabasePanel {
             return;
         };
         let alias: SharedString = connection.alias.clone().into();
-        self.active = Some(alias.clone());
+        if self.active.as_ref() != Some(&alias) {
+            self.active = Some(alias.clone());
+            self.sync_completion(cx);
+        }
         let target = self.target(&alias);
         let open = self
             .sessions
@@ -461,8 +530,7 @@ impl DatabasePanel {
                                         })),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.active = Some(alias.clone());
-                                    cx.notify();
+                                    this.select_connection(alias.clone(), cx)
                                 }))
                                 .into_any_element()
                         }

@@ -58,7 +58,8 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &SelectSchema, window, cx| {
                 pick_target(workspace, true, window, cx)
             });
-        let panel = cx.new(DatabasePanel::new);
+        let lsp_store = workspace.project().read(cx).lsp_store();
+        let panel = cx.new(|cx| DatabasePanel::new(lsp_store, cx));
         let status = cx.new(|cx| status::QueryStatus::new(panel.clone(), cx));
         workspace.add_panel(panel, window, cx);
         workspace.status_bar().update(cx, |status_bar, cx| {
