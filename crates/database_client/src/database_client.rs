@@ -3,6 +3,7 @@
 mod completion;
 mod connection_form;
 mod connections;
+mod csv_export;
 mod driver;
 mod dsn;
 mod list_picker;
