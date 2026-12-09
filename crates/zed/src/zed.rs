@@ -2387,6 +2387,15 @@ pub fn load_default_keymap(cx: &mut App) {
 
     cx.bind_keys(
         KeymapFile::load_asset(
+            "keymaps/database_client.json",
+            Some(KeybindSource::Default),
+            cx,
+        )
+        .unwrap(),
+    );
+
+    cx.bind_keys(
+        KeymapFile::load_asset(
             SPECIFIC_OVERRIDES_KEYMAP_PATH,
             Some(KeybindSource::Default),
             cx,

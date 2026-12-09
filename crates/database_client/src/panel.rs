@@ -1,0 +1,1336 @@
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use credentials_provider::CredentialsProvider;
+use db::kvp::KeyValueStore;
+use gpui::{
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window,
+    px,
+};
+use gpui_tokio::Tokio;
+use lsp::LanguageServerName;
+use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
+use settings::{Settings, SettingsStore};
+use ui::{
+    ColumnWidthConfig, CommonAnimationExt as _, KeyBinding, ListItem, ResizableColumnsState, Table,
+    TableInteractionState, TableResizeBehavior, UncheckedTableRow, prelude::*,
+};
+use util::ResultExt as _;
+use workspace::dock::{DockPosition, Panel, PanelEvent};
+
+use crate::{
+    Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    connection_form::ConnectionForm,
+    connections::{self, Connection, ConnectionFields, Engine},
+    driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
+};
+
+/// The zsql extension's language server, whose settings hold the saved connections.
+const ZSQL: LanguageServerName = LanguageServerName::new_static("zsql");
+
+pub struct DatabasePanel {
+    focus_handle: FocusHandle,
+    position: DockPosition,
+    connections: Vec<Result<Connection, String>>,
+    /// The alias queries run against.
+    active: Option<SharedString>,
+    /// The last SQL and Redis connections used, so a file of the other kind doesn't move your
+    /// next run to a different connection.
+    last_sql: Option<SharedString>,
+    last_redis: Option<SharedString>,
+    /// Open sessions by alias. A session is taken out while it runs a statement and put back
+    /// when the statement ends; it's reused only while its settings and target still match.
+    sessions: HashMap<SharedString, OpenSession>,
+    /// The database and schema picked for each connection, by alias.
+    targets: HashMap<SharedString, Target>,
+    pub(crate) run: Option<QueryRun>,
+    table: Entity<TableInteractionState>,
+    column_widths: Entity<ResizableColumnsState>,
+    /// The add/edit connection form, shown in place of the results while open.
+    form: Option<Entity<ConnectionForm>>,
+    /// The schema explorer's tables for each expanded connection.
+    explorer: HashMap<SharedString, Explored>,
+    expanded_tables: HashSet<(SharedString, String)>,
+    lsp_store: Entity<LspStore>,
+    /// Where this project's active connection and targets are kept between sessions.
+    state_key: Option<String>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// What the panel remembers per project (Zed workspace).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedState {
+    active: Option<String>,
+    targets: HashMap<String, Target>,
+}
+
+enum Explored {
+    Loading { _task: Task<()> },
+    Loaded(Vec<TableSchema>),
+    Failed(String),
+}
+
+/// Tells the zsql extension's language server (zed-db's proxy in front of sqls) which
+/// connection and database the panel runs against, with that connection's keychain password,
+/// so completion follows the panel.
+enum ZsqlSession {}
+
+impl lsp::notification::Notification for ZsqlSession {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "zsql/session";
+}
+
+struct OpenSession {
+    connection: Connection,
+    target: Target,
+    session: Session,
+    canceller: Option<Canceller>,
+}
+
+pub(crate) struct QueryRun {
+    pub(crate) connection: SharedString,
+    sql: SharedString,
+    pub(crate) started: Instant,
+    pub(crate) state: RunState,
+}
+
+pub(crate) enum RunState {
+    Running {
+        /// `None` while connecting, or for an engine that can't stop a command on the server
+        /// (Redis); cancelling then drops the task instead.
+        canceller: Option<Canceller>,
+        cancel_requested: bool,
+        _task: Task<()>,
+        _ticker: Task<()>,
+    },
+    Finished {
+        elapsed: Duration,
+        result: Result<Outcome, String>,
+    },
+    Cancelled {
+        elapsed: Duration,
+    },
+}
+
+impl DatabasePanel {
+    pub fn new(
+        lsp_store: Entity<LspStore>,
+        state_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            focus_handle: cx.focus_handle(),
+            position: DockPosition::Bottom,
+            connections: Vec::new(),
+            active: None,
+            last_sql: None,
+            last_redis: None,
+            sessions: HashMap::default(),
+            targets: HashMap::default(),
+            run: None,
+            table: cx.new(|cx| TableInteractionState::new(cx)),
+            column_widths: cx
+                .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
+            form: None,
+            explorer: HashMap::default(),
+            expanded_tables: HashSet::default(),
+            _subscriptions: [
+                cx.observe_global::<SettingsStore>(|this, cx| {
+                    let active = this.active.clone();
+                    this.reload_connections(cx);
+                    // zed-db's proxy refills passwords in every configuration Zed sends, so only
+                    // a changed active connection needs a new session.
+                    if this.active != active {
+                        this.sync_completion(cx);
+                    }
+                    cx.notify();
+                }),
+                cx.subscribe(&lsp_store, |this, _, event, cx| {
+                    if let LspStoreEvent::LanguageServerAdded(_, name, _) = event
+                        && *name == ZSQL
+                    {
+                        this.sync_completion(cx);
+                    }
+                }),
+            ],
+            lsp_store,
+            state_key,
+        };
+        this.reload_connections(cx);
+        this.restore_state(cx);
+        this
+    }
+
+    fn restore_state(&mut self, cx: &App) {
+        let Some(key) = &self.state_key else { return };
+        let saved = KeyValueStore::global(cx)
+            .read_kvp(key)
+            .log_err()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<SavedState>(&json).log_err())
+            .unwrap_or_default();
+        self.targets = saved
+            .targets
+            .into_iter()
+            .map(|(alias, target)| (alias.into(), target))
+            .collect();
+        // Settings may not be loaded yet; reload_connections drops it if it no longer exists.
+        if let Some(alias) = saved.active {
+            self.active = Some(alias.into());
+        }
+    }
+
+    fn save_state(&self, cx: &App) {
+        let Some(key) = self.state_key.clone() else {
+            return;
+        };
+        let state = SavedState {
+            active: self.active.as_ref().map(|alias| alias.to_string()),
+            targets: self
+                .targets
+                .iter()
+                .map(|(alias, target)| (alias.to_string(), target.clone()))
+                .collect(),
+        };
+        let Some(json) = serde_json::to_string(&state).log_err() else {
+            return;
+        };
+        let kvp = KeyValueStore::global(cx);
+        cx.background_spawn(async move { kvp.write_kvp(key, json).await })
+            .detach_and_log_err(cx);
+    }
+
+    fn reload_connections(&mut self, cx: &App) {
+        let lsp = &ProjectSettings::get_global(cx).lsp;
+        self.connections =
+            connections::parse(lsp.get(&ZSQL).and_then(|zsql| zsql.settings.as_ref()));
+        let valid: Vec<&Connection> = self.connections.iter().flatten().collect();
+        // Drop sessions whose connection was removed or edited.
+        self.sessions.retain(|_, open| {
+            valid
+                .iter()
+                .any(|connection| **connection == open.connection)
+        });
+        if !valid
+            .iter()
+            .any(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+        {
+            self.active = valid
+                .first()
+                .map(|connection| connection.alias.clone().into());
+        }
+    }
+
+    pub fn active_connection(&self) -> Option<&Connection> {
+        self.connections
+            .iter()
+            .flatten()
+            .find(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+    }
+
+    pub fn target(&self, alias: &str) -> Target {
+        self.targets.get(alias).cloned().unwrap_or_default()
+    }
+
+    pub fn connection_names(&self) -> Vec<SharedString> {
+        self.connections
+            .iter()
+            .flatten()
+            .map(|connection| connection.alias.clone().into())
+            .collect()
+    }
+
+    /// Opens the connection form, for `alias` or for a new connection.
+    pub fn open_form(
+        &mut self,
+        alias: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = alias.as_ref().and_then(|alias| {
+            self.connections
+                .iter()
+                .flatten()
+                .find(|connection| &connection.alias == alias)
+        });
+        let (fields, error) = match saved.map(ConnectionFields::from_connection) {
+            Some(Ok(fields)) => (fields, None),
+            Some(Err(error)) => (ConnectionFields::new(Engine::Postgres), Some(error)),
+            None => (ConnectionFields::new(Engine::Postgres), None),
+        };
+        let panel = cx.weak_entity();
+        let editing = alias.filter(|_| error.is_none());
+        self.form = Some(cx.new(|cx| {
+            let mut form = ConnectionForm::new(fields, editing, panel, window, cx);
+            if let Some(error) = error {
+                form.show(Err(error), cx);
+            }
+            form
+        }));
+        cx.notify();
+    }
+
+    /// Closes the form; after a save, `saved` is the connection to select.
+    pub fn close_form(&mut self, saved: Option<String>, cx: &mut Context<Self>) {
+        self.form = None;
+        if let Some(alias) = saved {
+            // Its password may have changed.
+            self.sessions.remove(alias.as_str());
+            // Resend even if it was already active: its password may have changed.
+            self.active = None;
+            self.set_active(alias.into(), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn select_connection(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        self.set_active(alias, cx);
+        cx.notify();
+    }
+
+    /// Makes `alias` the active connection, remembers it as the last one of its kind (SQL or
+    /// Redis), and points completion at it.
+    fn set_active(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        if self.active.as_ref() == Some(&alias) {
+            return;
+        }
+        let redis = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+            .map(|connection| connection.driver == Engine::Redis);
+        match redis {
+            Some(true) => self.last_redis = Some(alias.clone()),
+            Some(false) => self.last_sql = Some(alias.clone()),
+            None => {}
+        }
+        self.active = Some(alias);
+        self.sync_completion(cx);
+        self.save_state(cx);
+    }
+
+    /// Sends the active connection and database to every running zsql language server. Redis
+    /// isn't an sqls connection, so it leaves completion where it was.
+    fn sync_completion(&self, cx: &mut Context<Self>) {
+        let Some(connection) = self.active_connection() else {
+            return;
+        };
+        if connection.driver == Engine::Redis {
+            return;
+        }
+        let servers: Vec<_> = {
+            let lsp_store = self.lsp_store.read(cx);
+            lsp_store
+                .language_server_statuses()
+                .filter(|(_, status)| status.name == ZSQL)
+                .filter_map(|(id, _)| lsp_store.language_server_for_id(id))
+                .collect()
+        };
+        if servers.is_empty() {
+            return;
+        }
+        let alias = connection.alias.clone();
+        let database = self.target(&alias).database.unwrap_or_default();
+        let credentials = zed_credentials_provider::global(cx);
+        cx.spawn(async move |_, cx| {
+            let password = credentials
+                .read_credentials(&connections::credentials_url(&alias), cx)
+                .await?
+                .map(|(_, password)| String::from_utf8(password))
+                .transpose()?;
+            let mut session = serde_json::json!({ "connection": alias, "database": database });
+            if let Some(password) = password {
+                session["password"] = password.into();
+            }
+            for server in servers {
+                server.notify::<ZsqlSession>(session.clone())?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Picking a database clears the schema, which belongs to the previous database.
+    pub fn select_database(
+        &mut self,
+        alias: SharedString,
+        database: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.targets.insert(
+            alias.clone(),
+            Target {
+                database: Some(database),
+                schema: None,
+            },
+        );
+        self.sync_completion(cx);
+        self.refresh_explorer(&alias, cx);
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    pub fn select_schema(&mut self, alias: SharedString, schema: String, cx: &mut Context<Self>) {
+        self.targets.entry(alias.clone()).or_default().schema = Some(schema);
+        self.refresh_explorer(&alias, cx);
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    /// The active connection's databases, or its current database's schemas, from a short-lived
+    /// connection so a running query isn't disturbed.
+    pub fn list(
+        &self,
+        schemas: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(SharedString, Task<anyhow::Result<Vec<String>>>)> {
+        let connection = self.active_connection()?.clone();
+        let alias: SharedString = connection.alias.clone().into();
+        let target = self.target(&alias);
+        let credentials = zed_credentials_provider::global(cx);
+        let task = cx.spawn(async move |_, cx| {
+            let (mut session, _) = open_session(connection, target, credentials, cx).await?;
+            Tokio::spawn_result(cx, async move {
+                if schemas {
+                    session.schemas().await
+                } else {
+                    session.databases().await
+                }
+            })
+            .await
+        });
+        Some((alias, task))
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.run,
+            Some(QueryRun {
+                state: RunState::Running { .. },
+                ..
+            })
+        )
+    }
+
+    /// Runs `sql` from a `.redis` file (`redis`) or a SQL file. A file only runs against a
+    /// connection of its kind: the selected one if it fits, else the first that does.
+    pub fn run(&mut self, sql: String, redis: bool, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let last_of_kind = if redis {
+            &self.last_redis
+        } else {
+            &self.last_sql
+        };
+        let Some(connection) = pick_connection(
+            self.connections.iter().flatten(),
+            self.active.as_deref(),
+            last_of_kind.as_deref(),
+            redis,
+        )
+        .cloned() else {
+            self.run = Some(QueryRun {
+                connection: SharedString::default(),
+                sql: sql.trim().to_string().into(),
+                started: Instant::now(),
+                state: RunState::Finished {
+                    elapsed: Duration::ZERO,
+                    result: Err(if redis {
+                        "No Redis connection is saved.".into()
+                    } else {
+                        "No SQL connection is saved.".into()
+                    }),
+                },
+            });
+            cx.notify();
+            return;
+        };
+        let alias: SharedString = connection.alias.clone().into();
+        self.set_active(alias.clone(), cx);
+        let target = self.target(&alias);
+        let open = self
+            .sessions
+            .remove(&alias)
+            .filter(|open| open.target == target && open.connection == connection);
+        let canceller = open.as_ref().and_then(|open| open.canceller.clone());
+        let credentials = zed_credentials_provider::global(cx);
+
+        let task = cx.spawn({
+            let alias = alias.clone();
+            let sql = sql.clone();
+            async move |this, cx| {
+                let (session, canceller) = match open {
+                    Some(open) => (open.session, open.canceller),
+                    None => {
+                        match open_session(connection.clone(), target.clone(), credentials, cx)
+                            .await
+                        {
+                            Ok(opened) => {
+                                let canceller = opened.1.clone();
+                                this.update(cx, |this, _| this.connected(canceller)).ok();
+                                opened
+                            }
+                            Err(error) => {
+                                this.update(cx, |this, cx| this.finish(Err(error.to_string()), cx))
+                                    .ok();
+                                return;
+                            }
+                        }
+                    }
+                };
+                let execute = Tokio::spawn_result(cx, async move {
+                    let mut session = session;
+                    let result = session.execute(&sql).await;
+                    Ok((session, result))
+                });
+                let result = match execute.await {
+                    Ok((session, result)) => {
+                        this.update(cx, |this, _| {
+                            // Keep the session only if it's still what a run would open: the
+                            // settings or target may have changed while it ran, and a truncated
+                            // result leaves rows on the wire the next statement would wait for.
+                            let current =
+                                this.connections.iter().flatten().any(|c| *c == connection)
+                                    && this.target(&alias) == target;
+                            let truncated =
+                                matches!(&result, Ok(Outcome::Rows(set)) if set.truncated);
+                            if current && !truncated {
+                                this.sessions.insert(
+                                    alias,
+                                    OpenSession {
+                                        connection,
+                                        target,
+                                        session,
+                                        canceller,
+                                    },
+                                );
+                            }
+                        })
+                        .ok();
+                        result.map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                this.update(cx, |this, cx| this.finish(result, cx)).ok();
+            }
+        });
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.run = Some(QueryRun {
+            connection: alias,
+            sql: sql.trim().to_string().into(),
+            started: Instant::now(),
+            state: RunState::Running {
+                canceller,
+                cancel_requested: false,
+                _task: task,
+                _ticker: ticker,
+            },
+        });
+        cx.notify();
+    }
+
+    fn connected(&mut self, connected: Option<Canceller>) {
+        if let Some(QueryRun {
+            state: RunState::Running { canceller, .. },
+            ..
+        }) = &mut self.run
+        {
+            *canceller = connected;
+        }
+    }
+
+    fn finish(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.run else { return };
+        let RunState::Running {
+            cancel_requested, ..
+        } = run.state
+        else {
+            return;
+        };
+        let elapsed = run.started.elapsed();
+        let schema_changed =
+            (result.is_ok() && changes_schema(&run.sql)).then(|| run.connection.clone());
+        // A cancel that arrived too early or too late leaves the statement to finish; then its
+        // real result shows, so a cancelled UPDATE that committed doesn't look like it didn't.
+        run.state = if cancel_requested && result.is_err() {
+            RunState::Cancelled { elapsed }
+        } else {
+            if let Ok(Outcome::Rows(set)) = &result {
+                self.column_widths.update(cx, |widths, _| {
+                    *widths = ResizableColumnsState::new(
+                        set.columns.len() + 1,
+                        column_widths(set),
+                        vec![TableResizeBehavior::Resizable; set.columns.len() + 1],
+                    );
+                });
+            }
+            RunState::Finished { elapsed, result }
+        };
+        if let Some(alias) = schema_changed {
+            self.refresh_explorer(&alias, cx);
+            // Resending the session makes zed-db's proxy reconnect sqls, which is how sqls
+            // rebuilds the table list completion reads.
+            self.sync_completion(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.run else { return };
+        let RunState::Running {
+            canceller,
+            cancel_requested,
+            ..
+        } = &mut run.state
+        else {
+            return;
+        };
+        match canceller {
+            // The statement's error arrives next and finishes the run as cancelled.
+            Some(canceller) => {
+                *cancel_requested = true;
+                Tokio::spawn_result(cx, canceller.clone().cancel()).detach_and_log_err(cx);
+            }
+            // Dropping the task abandons the connection attempt, or the Redis command and its
+            // connection.
+            None => {
+                run.state = RunState::Cancelled {
+                    elapsed: run.started.elapsed(),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("connections")
+            .w(px(220.))
+            .h_full()
+            .p_1()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(cx.theme().colors().border_variant)
+            .children(
+                self.connections.iter().enumerate().flat_map(
+                    |(index, connection)| match connection {
+                        Ok(connection) => self.render_connection(index, connection, cx),
+                        Err(error) => vec![
+                            ListItem::new(("connection", index))
+                                .indent_level(1)
+                                .start_slot(Icon::new(IconName::Warning).color(Color::Error))
+                                .child(
+                                    Label::new(error.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error),
+                                )
+                                .tooltip(ui::Tooltip::text(error.clone()))
+                                .into_any_element(),
+                        ],
+                    },
+                ),
+            )
+            .child(
+                Button::new("new-connection", "New Connection")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
+            )
+    }
+
+    /// A connection's row and, when it's expanded, its tables and their columns.
+    fn render_connection(
+        &self,
+        index: usize,
+        connection: &Connection,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let alias: SharedString = connection.alias.clone().into();
+        let explored = self.explorer.get(&alias);
+        let mut rows = vec![
+            // Indented one level: the disclosure arrow sits left of the row's content.
+            ListItem::new(("connection", index))
+                .indent_level(1)
+                .always_show_disclosure_icon(true)
+                .toggle_state(self.active.as_ref() == Some(&alias))
+                .when(connection.driver != Engine::Redis, |item| {
+                    item.toggle(explored.is_some()).on_toggle(cx.listener({
+                        let alias = alias.clone();
+                        move |this, _, _, cx| this.toggle_explorer(alias.clone(), cx)
+                    }))
+                })
+                .start_slot(Icon::new(IconName::DatabaseZap).color(Color::Muted))
+                .child(
+                    h_flex().gap_2().child(Label::new(alias.clone())).child(
+                        Label::new(connection.driver.label())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+                .end_slot_on_hover(
+                    IconButton::new(("edit-connection", index), IconName::Pencil)
+                        .icon_size(IconSize::Small)
+                        .tooltip(ui::Tooltip::text("Edit Connection"))
+                        .on_click(cx.listener({
+                            let alias = alias.clone();
+                            move |this, _, window, cx| {
+                                this.open_form(Some(alias.to_string()), window, cx)
+                            }
+                        })),
+                )
+                .on_click(cx.listener({
+                    let alias = alias.clone();
+                    move |this, _, _, cx| this.select_connection(alias.clone(), cx)
+                }))
+                .into_any_element(),
+        ];
+        let note = |text: String, color: Color| {
+            ListItem::new(SharedString::from(format!("explorer-{alias}-note")))
+                .indent_level(2)
+                .child(Label::new(text).size(LabelSize::Small).color(color))
+                .into_any_element()
+        };
+        match explored {
+            None => {}
+            Some(Explored::Loading { .. }) => rows.push(note("Loading…".into(), Color::Muted)),
+            Some(Explored::Failed(error)) => rows.push(note(error.clone(), Color::Error)),
+            Some(Explored::Loaded(tables)) if tables.is_empty() => {
+                rows.push(note("No tables".into(), Color::Muted))
+            }
+            Some(Explored::Loaded(tables)) => {
+                for table in tables {
+                    let key = (alias.clone(), table.name.clone());
+                    let expanded = self.expanded_tables.contains(&key);
+                    rows.push(
+                        ListItem::new(SharedString::from(format!("table-{alias}-{}", table.name)))
+                            .indent_level(2)
+                            .always_show_disclosure_icon(true)
+                            .toggle(expanded)
+                            .on_toggle(cx.listener({
+                                let key = key.clone();
+                                move |this, _, _, cx| this.toggle_table(key.clone(), cx)
+                            }))
+                            .start_slot(Icon::new(IconName::Table).color(Color::Muted))
+                            .child(Label::new(table.name.clone()).size(LabelSize::Small))
+                            .tooltip(ui::Tooltip::text("Double-click to show the first 100 rows"))
+                            // Like DataGrip: the arrow expands, a double-click opens the data.
+                            .on_click(cx.listener({
+                                let key = key.clone();
+                                move |this, event: &ClickEvent, _, cx| {
+                                    if event.click_count() > 1 {
+                                        this.preview_table(key.0.clone(), &key.1, cx)
+                                    }
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                    if expanded {
+                        rows.extend(table.columns.iter().map(|(name, column_type)| {
+                            ListItem::new(SharedString::from(format!(
+                                "column-{alias}-{}-{name}",
+                                table.name
+                            )))
+                            .indent_level(3)
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(Label::new(name.clone()).size(LabelSize::Small))
+                                    .child(
+                                        Label::new(column_type.clone())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                            )
+                            .into_any_element()
+                        }));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn toggle_explorer(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        if self.explorer.remove(&alias).is_none() {
+            self.load_explorer(alias, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_table(&mut self, key: (SharedString, String), cx: &mut Context<Self>) {
+        if !self.expanded_tables.remove(&key) {
+            self.expanded_tables.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Loads a connection's tables for its current target, from a short-lived connection.
+    fn load_explorer(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        let Some(connection) = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let target = self.target(&alias);
+        let credentials = zed_credentials_provider::global(cx);
+        let task = cx.spawn({
+            let alias = alias.clone();
+            async move |this, cx| {
+                let tables = async {
+                    let (mut session, _) =
+                        open_session(connection, target, credentials, cx).await?;
+                    Tokio::spawn_result(cx, async move { session.tables().await }).await
+                }
+                .await;
+                this.update(cx, |this, cx| {
+                    if this.explorer.contains_key(&alias) {
+                        this.explorer.insert(
+                            alias,
+                            match tables {
+                                Ok(tables) => Explored::Loaded(tables),
+                                Err(error) => Explored::Failed(format!("{error:#}")),
+                            },
+                        );
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        });
+        self.explorer
+            .insert(alias, Explored::Loading { _task: task });
+    }
+
+    /// Reloads an expanded connection's tables, after its target or schema changed.
+    fn refresh_explorer(&mut self, alias: &SharedString, cx: &mut Context<Self>) {
+        if self.explorer.contains_key(alias) {
+            self.load_explorer(alias.clone(), cx);
+        }
+    }
+
+    fn preview_table(&mut self, alias: SharedString, table: &str, cx: &mut Context<Self>) {
+        let Some(connection) = self
+            .connections
+            .iter()
+            .flatten()
+            .find(|connection| connection.alias.as_str() == alias.as_ref())
+        else {
+            return;
+        };
+        let quoted = match connection.driver {
+            Engine::MySql => format!("`{}`", table.replace('`', "``")),
+            _ => format!("\"{}\"", table.replace('"', "\"\"")),
+        };
+        if self.is_running() {
+            return;
+        }
+        self.set_active(alias, cx);
+        self.run(format!("select * from {quoted} limit 100"), false, cx);
+    }
+
+    /// `connection ▸ database ▸ schema`, each opening its picker.
+    fn render_target_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let connection = self.active_connection()?;
+        let target = self.target(&connection.alias);
+        let part = |id: &'static str, label: String, is_default: bool, action: Box<dyn Action>| {
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .color(if is_default {
+                    Color::Muted
+                } else {
+                    Color::Default
+                })
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        };
+        let separator = || Label::new("▸").size(LabelSize::Small).color(Color::Muted);
+        Some(
+            h_flex()
+                .px_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(part(
+                    "pick-connection",
+                    connection.alias.clone(),
+                    false,
+                    SelectConnection.boxed_clone(),
+                ))
+                .when(connection.driver.has_databases(), |bar| {
+                    bar.child(separator()).child(part(
+                        "pick-database",
+                        target
+                            .database
+                            .clone()
+                            .unwrap_or_else(|| "default database".into()),
+                        target.database.is_none(),
+                        SelectDatabase.boxed_clone(),
+                    ))
+                })
+                .when(connection.driver.has_schemas(), |bar| {
+                    bar.child(separator()).child(part(
+                        "pick-schema",
+                        target
+                            .schema
+                            .clone()
+                            .unwrap_or_else(|| "default schema".into()),
+                        target.schema.is_none(),
+                        SelectSchema.boxed_clone(),
+                    ))
+                }),
+        )
+    }
+
+    fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(run) = &self.run else {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Label::new("Run the statement under the cursor of a .sql file with")
+                                .color(Color::Muted),
+                        )
+                        .children(run_keystrokes(cx)),
+                )
+                .into_any_element();
+        };
+        let summary = |text: String, color: Color| {
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .child(Label::new(run.connection.clone()).size(LabelSize::Small))
+                .child(Label::new(text).size(LabelSize::Small).color(color))
+        };
+        match &run.state {
+            RunState::Running { .. } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("running · {:.1}s", run.started.elapsed().as_secs_f32()),
+                    Color::Muted,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Cancelled { elapsed } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("cancelled after {:.1}s", elapsed.as_secs_f32()),
+                    Color::Warning,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Err(error),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!("failed · {}", duration(*elapsed)),
+                    Color::Error,
+                ))
+                .child(
+                    div()
+                        .px_2()
+                        .child(Label::new(error.clone()).color(Color::Error)),
+                )
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Ok(Outcome::Affected(rows)),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!(
+                        "{rows} {} affected · {}",
+                        if *rows == 1 { "row" } else { "rows" },
+                        duration(*elapsed)
+                    ),
+                    Color::Muted,
+                ))
+                .child(sql_preview(&run.sql, cx))
+                .into_any_element(),
+            RunState::Finished {
+                elapsed,
+                result: Ok(Outcome::Rows(set)),
+            } => v_flex()
+                .size_full()
+                .child(summary(
+                    format!(
+                        "{} {}{} · {}",
+                        set.rows.len(),
+                        if set.rows.len() == 1 { "row" } else { "rows" },
+                        if set.truncated {
+                            " (first rows only)"
+                        } else {
+                            ""
+                        },
+                        duration(*elapsed)
+                    ),
+                    Color::Muted,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_grid(set, window, cx)),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn render_grid(
+        &self,
+        set: &ResultSet,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cols = set.columns.len() + 1;
+        let mut header: Vec<AnyElement> = vec![div().into_any_element()];
+        header.extend(set.columns.iter().map(|column| {
+            h_flex()
+                .gap_1()
+                .child(Label::new(column.name.clone()).size(LabelSize::Small))
+                .child(
+                    Label::new(column.type_name.clone())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element()
+        }));
+        Table::new(cols)
+            .interactable(&self.table)
+            .width_config(ColumnWidthConfig::Resizable(self.column_widths.clone()))
+            .header(header)
+            .pin_cols(1)
+            .striped()
+            .uniform_list(
+                "query-results",
+                set.rows.len(),
+                cx.processor(|this, range: Range<usize>, _window, _cx| this.render_rows(range)),
+            )
+            .into_any_element()
+    }
+
+    fn render_rows(&self, range: Range<usize>) -> Vec<UncheckedTableRow<AnyElement>> {
+        let Some(QueryRun {
+            state:
+                RunState::Finished {
+                    result: Ok(Outcome::Rows(set)),
+                    ..
+                },
+            ..
+        }) = &self.run
+        else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|index| {
+                let row = set.rows.get(index)?;
+                let mut cells = Vec::with_capacity(row.len() + 1);
+                cells.push(
+                    Label::new((index + 1).to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .into_any_element(),
+                );
+                cells.extend(row.iter().map(|cell| {
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(match cell {
+                            Some(text) => Label::new(text.clone()).size(LabelSize::Small),
+                            None => Label::new("NULL")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .italic(),
+                        })
+                        .into_any_element()
+                }));
+                Some(cells)
+            })
+            .collect()
+    }
+}
+
+/// The connection a file runs against: the selected one if it's the file's kind (Redis or SQL),
+/// else the last one of that kind used, else the first.
+fn pick_connection<'a>(
+    connections: impl Iterator<Item = &'a Connection> + Clone,
+    active: Option<&str>,
+    last_of_kind: Option<&str>,
+    redis: bool,
+) -> Option<&'a Connection> {
+    let fits = |connection: &&Connection| (connection.driver == Engine::Redis) == redis;
+    let named = |alias: Option<&str>| {
+        connections
+            .clone()
+            .filter(fits)
+            .find(|connection| Some(connection.alias.as_str()) == alias)
+    };
+    named(active)
+        .or_else(|| named(last_of_kind))
+        .or_else(|| connections.clone().find(fits))
+}
+
+/// Whether a statement may have added, changed or removed tables, so the explorer reloads.
+/// shortcut: matches keywords anywhere, so a keyword inside a string reloads needlessly.
+fn changes_schema(sql: &str) -> bool {
+    sql.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| {
+            ["create", "alter", "drop", "rename"]
+                .iter()
+                .any(|kw| word.eq_ignore_ascii_case(kw))
+        })
+}
+
+/// Connects with the password saved in the keychain for this connection, if there is one.
+async fn open_session(
+    connection: Connection,
+    target: Target,
+    credentials: Arc<dyn CredentialsProvider>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<(Session, Option<Canceller>)> {
+    let password = credentials
+        .read_credentials(&connections::credentials_url(&connection.alias), cx)
+        .await?
+        .map(|(_, password)| String::from_utf8(password))
+        .transpose()?;
+    Tokio::spawn_result(cx, async move {
+        Session::connect(&connection, &target, password.as_deref()).await
+    })
+    .await
+}
+
+/// Widths from the header and the first rows: about 7px per character, between 60px and 400px.
+fn column_widths(set: &ResultSet) -> Vec<AbsoluteLength> {
+    let row_number = AbsoluteLength::Pixels(px(16. + 7. * set.rows.len().to_string().len() as f32));
+    let mut widths = vec![row_number];
+    widths.extend(set.columns.iter().enumerate().map(|(index, column)| {
+        let longest = set
+            .rows
+            .iter()
+            .take(100)
+            .map(|row| {
+                row.get(index)
+                    .and_then(Option::as_ref)
+                    .map_or(4, |text| text.chars().count())
+            })
+            .chain([column.name.chars().count() + column.type_name.chars().count() + 1])
+            .max()
+            .unwrap_or(4);
+        AbsoluteLength::Pixels(px((24. + 7. * longest as f32).clamp(60., 400.)))
+    }));
+    widths
+}
+
+/// The Run binding lives in the `.sql` editor's context, so `KeyBinding::for_action` from the panel
+/// finds nothing; show the most recently defined binding's keys instead.
+fn run_keystrokes(cx: &App) -> Option<KeyBinding> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let binding = keymap.bindings_for_action(&Run).last()?;
+    Some(KeyBinding::from_keystrokes(
+        binding.keystrokes().into(),
+        false,
+    ))
+}
+
+fn duration(elapsed: Duration) -> String {
+    if elapsed < Duration::from_secs(1) {
+        format!("{} ms", elapsed.as_millis())
+    } else {
+        format!("{:.2} s", elapsed.as_secs_f32())
+    }
+}
+
+fn sql_preview(sql: &SharedString, cx: &App) -> impl IntoElement {
+    div().px_2().child(
+        Label::new(sql.clone())
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .buffer_font(cx),
+    )
+}
+
+impl Render for DatabasePanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.connections.is_empty() && self.form.is_none() {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("No connections"))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("first-connection", "New Connection")
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_form(None, window, cx)
+                                })),
+                        )
+                        .child(Button::new("open-settings", "Open Settings").on_click(
+                            |_, window, cx| {
+                                window.dispatch_action(
+                                    zed_actions::OpenSettingsFile.boxed_clone(),
+                                    cx,
+                                )
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else if let Some(form) = &self.form {
+            h_flex()
+                .size_full()
+                .items_start()
+                .child(self.render_connections(cx))
+                .child(div().flex_1().min_w_0().h_full().child(form.clone()))
+                .into_any_element()
+        } else {
+            h_flex()
+                .size_full()
+                .items_start()
+                .child(self.render_connections(cx))
+                .child(
+                    div().flex_1().min_w_0().h_full().child(
+                        v_flex()
+                            .size_full()
+                            .children(self.render_target_bar(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.render_results(window, cx)),
+                            ),
+                    ),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .id("database-panel")
+            .key_context("DatabasePanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
+            .size_full()
+            .child(body)
+    }
+}
+
+impl Focusable for DatabasePanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for DatabasePanel {}
+
+impl Panel for DatabasePanel {
+    fn persistent_name() -> &'static str {
+        "DatabasePanel"
+    }
+
+    fn panel_key() -> &'static str {
+        "DatabasePanel"
+    }
+
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        self.position
+    }
+
+    fn position_is_valid(&self, _position: DockPosition) -> bool {
+        true
+    }
+
+    fn set_position(
+        &mut self,
+        position: DockPosition,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.position = position;
+        cx.notify();
+    }
+
+    fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+        px(320.)
+    }
+
+    fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+        Some(IconName::DatabaseZap)
+    }
+
+    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+        Some("Database Panel")
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        ToggleFocus.boxed_clone()
+    }
+
+    /// Upstream panels use 0–7; a wide gap keeps a future upstream panel from colliding.
+    fn activation_priority(&self) -> u32 {
+        100
+    }
+}
+
+pub(crate) fn spinner() -> Icon {
+    Icon::new(IconName::LoadCircle)
+        .size(IconSize::Small)
+        .color(Color::Accent)
+        .with_rotate_animation(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_the_other_kind_does_not_move_the_next_run() {
+        let connection = |alias: &str, driver| Connection {
+            alias: alias.into(),
+            driver,
+            data_source_name: String::new(),
+            ssh_config: None,
+        };
+        let connections = [
+            connection("first", Engine::Postgres),
+            connection("picked", Engine::MySql),
+            connection("cache", Engine::Redis),
+        ];
+        let pick = |active, last, redis| {
+            pick_connection(connections.iter(), active, last, redis).map(|c| c.alias.as_str())
+        };
+        assert_eq!(pick(Some("picked"), None, false), Some("picked"));
+        // After a .redis file made `cache` active, SQL goes back to the SQL connection last used.
+        assert_eq!(pick(Some("cache"), Some("picked"), false), Some("picked"));
+        assert_eq!(pick(Some("picked"), None, true), Some("cache"));
+        assert_eq!(pick(None, None, false), Some("first"));
+    }
+}
