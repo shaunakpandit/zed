@@ -1,5 +1,6 @@
 //! The Database panel: a SQL client docked under the editor.
 
+mod completion;
 mod connection_form;
 mod connections;
 mod driver;
@@ -10,9 +11,12 @@ mod redis_commands;
 mod statement;
 mod status;
 
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use editor::{Editor, MultiBufferOffset};
 use gpui::{App, AppContext as _, Context, SharedString, TaskExt as _, Window, actions};
+use language::LanguageRegistry;
 use picker::Picker;
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
@@ -38,7 +42,9 @@ actions!(
     ]
 );
 
-pub fn init(cx: &mut App) {
+pub fn init(languages: Arc<LanguageRegistry>, cx: &mut App) {
+    // SQL itself comes from the registry's sql extension; this attaches completion to it.
+    languages.register_lsp_adapter("SQL".into(), Arc::new(completion::SqlsAdapter));
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else { return };
         workspace

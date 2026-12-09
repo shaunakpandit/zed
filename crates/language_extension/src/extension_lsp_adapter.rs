@@ -74,6 +74,15 @@ impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
         language_server_name: &LanguageServerName,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        // A built-in server of the same name kept the extension's from registering, so it isn't
+        // the extension's to remove or stop.
+        if self
+            .language_registry
+            .adapter_for_name(language_server_name)
+            .is_some_and(|adapter| !adapter.adapter.is_extension())
+        {
+            return Task::ready(Ok(()));
+        }
         self.language_registry
             .remove_lsp_adapter(language, language_server_name);
 
