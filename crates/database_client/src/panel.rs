@@ -13,7 +13,6 @@ use gpui::{
     px,
 };
 use gpui_tokio::Tokio;
-use lsp::LanguageServerName;
 use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
 use settings::{Settings, SettingsStore};
 use ui::{
@@ -25,13 +24,11 @@ use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
     Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
     driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
 };
-
-/// The zsql extension's language server, whose settings hold the saved connections.
-const ZSQL: LanguageServerName = LanguageServerName::new_static("zsql");
 
 pub struct DatabasePanel {
     focus_handle: FocusHandle,
@@ -73,16 +70,6 @@ enum Explored {
     Loading { _task: Task<()> },
     Loaded(Vec<TableSchema>),
     Failed(String),
-}
-
-/// Tells the zsql extension's language server (zed-db's proxy in front of sqls) which
-/// connection and database the panel runs against, with that connection's keychain password,
-/// so completion follows the panel.
-enum ZsqlSession {}
-
-impl lsp::notification::Notification for ZsqlSession {
-    type Params = serde_json::Value;
-    const METHOD: &'static str = "zsql/session";
 }
 
 struct OpenSession {
@@ -143,8 +130,8 @@ impl DatabasePanel {
                 cx.observe_global::<SettingsStore>(|this, cx| {
                     let active = this.active.clone();
                     this.reload_connections(cx);
-                    // zed-db's proxy refills passwords in every configuration Zed sends, so only
-                    // a changed active connection needs a new session.
+                    // The configuration Zed sends on a settings change carries the passwords, so
+                    // only a changed active connection needs a new session.
                     if this.active != active {
                         this.sync_completion(cx);
                     }
@@ -315,8 +302,9 @@ impl DatabasePanel {
         self.save_state(cx);
     }
 
-    /// Sends the active connection and database to every running zsql language server. Redis
-    /// isn't an sqls connection, so it leaves completion where it was.
+    /// Points every running sqls at the active connection and database: sends the configuration
+    /// with that database written in, then switches to the connection, since sqls reconnects only
+    /// on a switch. Redis isn't an sqls connection, so it leaves completion where it was.
     fn sync_completion(&self, cx: &mut Context<Self>) {
         let Some(connection) = self.active_connection() else {
             return;
@@ -336,20 +324,33 @@ impl DatabasePanel {
             return;
         }
         let alias = connection.alias.clone();
-        let database = self.target(&alias).database.unwrap_or_default();
-        let credentials = zed_credentials_provider::global(cx);
+        let database = self.target(&alias).database;
+        let settings = ProjectSettings::get_global(cx)
+            .lsp
+            .get(&ZSQL)
+            .and_then(|zsql| zsql.settings.clone());
         cx.spawn(async move |_, cx| {
-            let password = credentials
-                .read_credentials(&connections::credentials_url(&alias), cx)
-                .await?
-                .map(|(_, password)| String::from_utf8(password))
-                .transpose()?;
-            let mut session = serde_json::json!({ "connection": alias, "database": database });
-            if let Some(password) = password {
-                session["password"] = password.into();
-            }
+            let target = database
+                .as_deref()
+                .map(|database| (alias.as_str(), database));
+            let settings = completion::configuration(settings, target, cx).await;
             for server in servers {
-                server.notify::<ZsqlSession>(session.clone())?;
+                server.notify::<lsp::notification::DidChangeConfiguration>(
+                    lsp::DidChangeConfigurationParams {
+                        settings: settings.clone(),
+                    },
+                )?;
+                server
+                    .request::<lsp::request::ExecuteCommand>(
+                        lsp::ExecuteCommandParams {
+                            command: "switchConnections".into(),
+                            arguments: vec![alias.clone().into()],
+                            ..Default::default()
+                        },
+                        lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()?;
             }
             anyhow::Ok(())
         })
@@ -584,8 +585,8 @@ impl DatabasePanel {
         };
         if let Some(alias) = schema_changed {
             self.refresh_explorer(&alias, cx);
-            // Resending the session makes zed-db's proxy reconnect sqls, which is how sqls
-            // rebuilds the table list completion reads.
+            // Switching connections reconnects sqls, which is how it rebuilds the table list
+            // completion reads.
             self.sync_completion(cx);
         }
         cx.notify();
