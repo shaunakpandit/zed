@@ -19,9 +19,9 @@ use ui::{
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
-    Cancel, Run, ToggleFocus,
+    Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
     connections::{self, Connection, Engine},
-    driver::{Canceller, Outcome, ResultSet, Session},
+    driver::{Canceller, Outcome, ResultSet, Session, Target},
 };
 
 /// The zsql extension's language server, whose settings hold the saved connections.
@@ -33,13 +33,22 @@ pub struct DatabasePanel {
     connections: Vec<Result<Connection, String>>,
     /// The alias queries run against.
     active: Option<SharedString>,
-    /// Open sessions by alias, with the settings they were opened from. A session is taken out
-    /// while it runs a statement and put back when the statement ends.
-    sessions: HashMap<SharedString, (Connection, Session, Option<Canceller>)>,
+    /// Open sessions by alias. A session is taken out while it runs a statement and put back
+    /// when the statement ends; it's reused only while its settings and target still match.
+    sessions: HashMap<SharedString, OpenSession>,
+    /// The database and schema picked for each connection, by alias.
+    targets: HashMap<SharedString, Target>,
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
     _settings: Subscription,
+}
+
+struct OpenSession {
+    connection: Connection,
+    target: Target,
+    session: Session,
+    canceller: Option<Canceller>,
 }
 
 pub(crate) struct QueryRun {
@@ -75,6 +84,7 @@ impl DatabasePanel {
             connections: Vec::new(),
             active: None,
             sessions: HashMap::default(),
+            targets: HashMap::default(),
             run: None,
             table: cx.new(|cx| TableInteractionState::new(cx)),
             column_widths: cx
@@ -94,8 +104,11 @@ impl DatabasePanel {
             connections::parse(lsp.get(&ZSQL).and_then(|zsql| zsql.settings.as_ref()));
         let valid: Vec<&Connection> = self.connections.iter().flatten().collect();
         // Drop sessions whose connection was removed or edited.
-        self.sessions
-            .retain(|_, (opened, _, _)| valid.iter().any(|connection| *connection == opened));
+        self.sessions.retain(|_, open| {
+            valid
+                .iter()
+                .any(|connection| **connection == open.connection)
+        });
         if !valid
             .iter()
             .any(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
@@ -104,6 +117,73 @@ impl DatabasePanel {
                 .first()
                 .map(|connection| connection.alias.clone().into());
         }
+    }
+
+    pub fn active_connection(&self) -> Option<&Connection> {
+        self.connections
+            .iter()
+            .flatten()
+            .find(|connection| Some(connection.alias.as_str()) == self.active.as_deref())
+    }
+
+    pub fn target(&self, alias: &str) -> Target {
+        self.targets.get(alias).cloned().unwrap_or_default()
+    }
+
+    pub fn connection_names(&self) -> Vec<SharedString> {
+        self.connections
+            .iter()
+            .flatten()
+            .map(|connection| connection.alias.clone().into())
+            .collect()
+    }
+
+    pub fn select_connection(&mut self, alias: SharedString, cx: &mut Context<Self>) {
+        self.active = Some(alias);
+        cx.notify();
+    }
+
+    /// Picking a database clears the schema, which belongs to the previous database.
+    pub fn select_database(
+        &mut self,
+        alias: SharedString,
+        database: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.targets.insert(
+            alias,
+            Target {
+                database: Some(database),
+                schema: None,
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn select_schema(&mut self, alias: SharedString, schema: String, cx: &mut Context<Self>) {
+        self.targets.entry(alias).or_default().schema = Some(schema);
+        cx.notify();
+    }
+
+    /// The active connection's databases, or its current database's schemas, from a short-lived
+    /// connection so a running query isn't disturbed.
+    pub fn list(
+        &self,
+        schemas: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(SharedString, Task<anyhow::Result<Vec<String>>>)> {
+        let connection = self.active_connection()?.clone();
+        let alias: SharedString = connection.alias.clone().into();
+        let target = self.target(&alias);
+        let task = Tokio::spawn_result(cx, async move {
+            let (mut session, _) = Session::connect(&connection, &target).await?;
+            if schemas {
+                session.schemas().await
+            } else {
+                session.databases().await
+            }
+        });
+        Some((alias, task))
     }
 
     pub fn is_running(&self) -> bool {
@@ -150,21 +230,24 @@ impl DatabasePanel {
         };
         let alias: SharedString = connection.alias.clone().into();
         self.active = Some(alias.clone());
-        let open = self.sessions.remove(&alias);
-        let canceller = open
-            .as_ref()
-            .and_then(|(_, _, canceller)| canceller.clone());
+        let target = self.target(&alias);
+        let open = self
+            .sessions
+            .remove(&alias)
+            .filter(|open| open.target == target);
+        let canceller = open.as_ref().and_then(|open| open.canceller.clone());
 
         let task = cx.spawn({
             let alias = alias.clone();
             let sql = sql.clone();
             async move |this, cx| {
                 let (session, canceller) = match open {
-                    Some((_, session, canceller)) => (session, canceller),
+                    Some(open) => (open.session, open.canceller),
                     None => {
                         let connect = Tokio::spawn_result(cx, {
                             let connection = connection.clone();
-                            async move { Session::connect(&connection).await }
+                            let target = target.clone();
+                            async move { Session::connect(&connection, &target).await }
                         });
                         match connect.await {
                             Ok(opened) => {
@@ -188,8 +271,15 @@ impl DatabasePanel {
                 let result = match execute.await {
                     Ok((session, result)) => {
                         this.update(cx, |this, _| {
-                            this.sessions
-                                .insert(alias, (connection, session, canceller));
+                            this.sessions.insert(
+                                alias,
+                                OpenSession {
+                                    connection,
+                                    target,
+                                    session,
+                                    canceller,
+                                },
+                            );
                         })
                         .ok();
                         result.map_err(|error| error.to_string())
@@ -327,6 +417,58 @@ impl DatabasePanel {
                             .into_any_element(),
                     }),
             )
+    }
+
+    /// `connection ▸ database ▸ schema`, each opening its picker.
+    fn render_target_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let connection = self.active_connection()?;
+        let target = self.target(&connection.alias);
+        let part = |id: &'static str, label: String, is_default: bool, action: Box<dyn Action>| {
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .color(if is_default {
+                    Color::Muted
+                } else {
+                    Color::Default
+                })
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        };
+        let separator = || Label::new("▸").size(LabelSize::Small).color(Color::Muted);
+        Some(
+            h_flex()
+                .px_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(part(
+                    "pick-connection",
+                    connection.alias.clone(),
+                    false,
+                    SelectConnection.boxed_clone(),
+                ))
+                .when(connection.driver.has_databases(), |bar| {
+                    bar.child(separator()).child(part(
+                        "pick-database",
+                        target
+                            .database
+                            .clone()
+                            .unwrap_or_else(|| "default database".into()),
+                        target.database.is_none(),
+                        SelectDatabase.boxed_clone(),
+                    ))
+                })
+                .when(connection.driver.has_schemas(), |bar| {
+                    bar.child(separator()).child(part(
+                        "pick-schema",
+                        target
+                            .schema
+                            .clone()
+                            .unwrap_or_else(|| "default schema".into()),
+                        target.schema.is_none(),
+                        SelectSchema.boxed_clone(),
+                    ))
+                }),
+        )
     }
 
     fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -578,11 +720,17 @@ impl Render for DatabasePanel {
                 .items_start()
                 .child(self.render_connections(cx))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_results(window, cx)),
+                    div().flex_1().min_w_0().h_full().child(
+                        v_flex()
+                            .size_full()
+                            .children(self.render_target_bar(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.render_results(window, cx)),
+                            ),
+                    ),
                 )
                 .into_any_element()
         };

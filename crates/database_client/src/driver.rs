@@ -38,6 +38,13 @@ pub enum Outcome {
     Affected(u64),
 }
 
+/// The database and schema a connection runs in; `None` is the connection string's default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+}
+
 /// An open connection, kept between runs so session state (attached databases, settings) lasts.
 pub enum Session {
     Sqlite(SqliteConnection),
@@ -104,7 +111,10 @@ impl Canceller {
 impl Session {
     /// The canceller is `None` when the engine can't stop a command on the server side (Redis
     /// runs each command to completion); cancelling then drops the run and its connection.
-    pub async fn connect(connection: &Connection) -> Result<(Session, Option<Canceller>)> {
+    pub async fn connect(
+        connection: &Connection,
+        target: &Target,
+    ) -> Result<(Session, Option<Canceller>)> {
         match connection.driver {
             Engine::Sqlite => {
                 // shortcut: dataSourceName is used as a plain path; go-sqlite3's `file:...?mode=ro`
@@ -120,7 +130,10 @@ impl Session {
                 ))
             }
             Engine::MySql => {
-                let options = dsn::mysql(&connection.data_source_name)?;
+                let mut options = dsn::mysql(&connection.data_source_name)?;
+                if let Some(database) = &target.database {
+                    options = options.database(database);
+                }
                 let mut connection = options.connect().await?;
                 let (connection_id,): (u64,) = sqlx::query_as("select connection_id()")
                     .fetch_one(&mut connection)
@@ -134,8 +147,15 @@ impl Session {
                 ))
             }
             Engine::Postgres => {
-                let options = dsn::postgres(&connection.data_source_name)?;
+                let mut options = dsn::postgres(&connection.data_source_name)?;
+                if let Some(database) = &target.database {
+                    options = options.database(database);
+                }
                 let mut connection = options.connect().await?;
+                if let Some(schema) = &target.schema {
+                    let set_path = format!("set search_path to {}", quote_identifier(schema));
+                    sqlx::query(&set_path).execute(&mut connection).await?;
+                }
                 let (backend_pid,): (i32,) = sqlx::query_as("select pg_backend_pid()")
                     .fetch_one(&mut connection)
                     .await?;
@@ -152,11 +172,55 @@ impl Session {
                 // The default 500 ms reply timeout fails blocking commands like BLPOP while leaving
                 // them blocked on the server, in front of every later command on this connection.
                 let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
-                let connection = client
+                let mut connection = client
                     .get_multiplexed_async_connection_with_config(&config)
                     .await?;
+                if let Some(database) = &target.database {
+                    redis::cmd("SELECT")
+                        .arg(database)
+                        .query_async::<()>(&mut connection)
+                        .await?;
+                }
                 Ok((Session::Redis(connection), None))
             }
+        }
+    }
+
+    pub async fn databases(&mut self) -> Result<Vec<String>> {
+        let sql = match self {
+            Session::MySql(_) => "show databases",
+            Session::Postgres(_) => {
+                "select datname from pg_database where datallowconn and not datistemplate order by 1"
+            }
+            Session::Redis(connection) => {
+                let reply = redis::cmd("CONFIG")
+                    .arg("GET")
+                    .arg("databases")
+                    .query_async::<redis::Value>(connection)
+                    .await?;
+                let count = redis_commands::reply_grid(&["CONFIG".into()], reply)
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(1)?.as_ref()?.parse().ok())
+                    .unwrap_or(16);
+                return Ok((0..count).map(|number: usize| number.to_string()).collect());
+            }
+            Session::Sqlite(_) => bail!(
+                "SQLite has no databases to switch between: unqualified names already search main, temp and attached databases"
+            ),
+        };
+        first_column(self.execute(sql).await?)
+    }
+
+    pub async fn schemas(&mut self) -> Result<Vec<String>> {
+        match self {
+            Session::Postgres(_) => first_column(
+                self.execute(
+                    "select schema_name from information_schema.schemata where schema_name not like 'pg\\_%' and schema_name <> 'information_schema' order by 1",
+                )
+                .await?,
+            ),
+            _ => bail!("Only PostgreSQL has schemas separate from databases"),
         }
     }
 
@@ -257,6 +321,22 @@ async fn collect<Q, R: Row>(
     })
 }
 
+fn first_column(outcome: Outcome) -> Result<Vec<String>> {
+    Ok(match outcome {
+        Outcome::Rows(set) => set
+            .rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+            .map(|name| name.to_string())
+            .collect(),
+        Outcome::Affected(_) => Vec::new(),
+    })
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// MySQL and PostgreSQL send results of plain (unprepared) queries as text, whatever the
 /// column type; binary columns come out as the server's text form (PostgreSQL's `\\x...` hex).
 fn text_cell<DB: Database>(row: &DB::Row, index: usize) -> Option<SharedString>
@@ -314,7 +394,9 @@ mod tests {
     #[tokio::test]
     async fn runs_statements_and_formats_cells() {
         let (_dir, connection) = notes_db();
-        let (mut session, _) = Session::connect(&connection).await.unwrap();
+        let (mut session, _) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
 
         let outcome = session
             .execute("create table notes (id integer, title text, score real, data blob); insert into notes values (1, 'groceries', 2.5, x'0102'), (2, null, null, null)")
@@ -349,7 +431,9 @@ mod tests {
     #[tokio::test]
     async fn truncates_at_the_row_limit() {
         let (_dir, connection) = notes_db();
-        let (mut session, _) = Session::connect(&connection).await.unwrap();
+        let (mut session, _) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
         let sql = format!(
             "with recursive n(i) as (select 1 union all select i + 1 from n where i < {}) select i from n",
             ROW_LIMIT + 1
@@ -362,7 +446,9 @@ mod tests {
     #[tokio::test]
     async fn cancel_interrupts_a_running_statement() {
         let (_dir, connection) = notes_db();
-        let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
         let canceller = canceller.unwrap();
         // Counts forever until interrupted.
         let endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n";
@@ -400,7 +486,9 @@ mod tests {
     }
 
     async fn server_suite(connection: Connection, endless: &str) {
-        let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
         let canceller = canceller.unwrap();
         session
             .execute("drop table if exists zsql_test")
@@ -480,7 +568,9 @@ mod tests {
         let Some(connection) = server("ZSQL_TEST_REDIS", Engine::Redis) else {
             return;
         };
-        let (mut session, canceller) = Session::connect(&connection).await.unwrap();
+        let (mut session, canceller) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
         assert!(canceller.is_none());
         let set = rows(
             session
@@ -508,5 +598,112 @@ mod tests {
         )
         .await;
         assert!(blocked.is_err(), "BLPOP returned instead of blocking");
+    }
+
+    fn first_cell(outcome: Outcome) -> Option<String> {
+        rows(outcome)
+            .rows
+            .into_iter()
+            .next()?
+            .into_iter()
+            .next()?
+            .map(|cell| cell.to_string())
+    }
+
+    #[tokio::test]
+    async fn postgres_targets() {
+        let Some(connection) = server("ZSQL_TEST_POSTGRES", Engine::Postgres) else {
+            return;
+        };
+        let (mut session, _) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
+        session
+            .execute("drop schema if exists \"zsql s\" cascade; create schema \"zsql s\"; create table \"zsql s\".t (id int); insert into \"zsql s\".t values (7)")
+            .await
+            .unwrap();
+        assert!(
+            session
+                .databases()
+                .await
+                .unwrap()
+                .contains(&"shop".to_string())
+        );
+        assert!(
+            session
+                .schemas()
+                .await
+                .unwrap()
+                .contains(&"zsql s".to_string())
+        );
+
+        let target = Target {
+            database: Some("shop".into()),
+            schema: Some("zsql s".into()),
+        };
+        let (mut in_schema, _) = Session::connect(&connection, &target).await.unwrap();
+        assert_eq!(
+            first_cell(in_schema.execute("select id from t").await.unwrap()).as_deref(),
+            Some("7")
+        );
+        session
+            .execute("drop schema \"zsql s\" cascade")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_targets() {
+        let Some(connection) = server("ZSQL_TEST_MYSQL", Engine::MySql) else {
+            return;
+        };
+        let target = Target {
+            database: Some("information_schema".into()),
+            schema: None,
+        };
+        let (mut session, _) = Session::connect(&connection, &target).await.unwrap();
+        let databases = session.databases().await.unwrap();
+        assert!(databases.contains(&"shop".to_string()), "{databases:?}");
+        assert_eq!(
+            first_cell(session.execute("select database()").await.unwrap()).as_deref(),
+            Some("information_schema")
+        );
+        assert!(session.schemas().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn redis_targets() {
+        let Some(connection) = server("ZSQL_TEST_REDIS", Engine::Redis) else {
+            return;
+        };
+        let (mut first, _) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
+        assert_eq!(first.databases().await.unwrap().len(), 16);
+        let target = Target {
+            database: Some("1".into()),
+            schema: None,
+        };
+        let (mut second, _) = Session::connect(&connection, &target).await.unwrap();
+        second.execute("SET zsql:in-db-1 yes").await.unwrap();
+        assert_eq!(
+            first_cell(first.execute("GET zsql:in-db-1").await.unwrap()),
+            None
+        );
+        assert_eq!(
+            first_cell(second.execute("GET zsql:in-db-1").await.unwrap()).as_deref(),
+            Some("yes")
+        );
+        second.execute("DEL zsql:in-db-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_has_no_databases_or_schemas() {
+        let (_dir, connection) = notes_db();
+        let (mut session, _) = Session::connect(&connection, &Target::default())
+            .await
+            .unwrap();
+        assert!(session.databases().await.is_err());
+        assert!(session.schemas().await.is_err());
     }
 }

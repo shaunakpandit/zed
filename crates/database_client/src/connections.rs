@@ -30,6 +30,14 @@ pub enum Engine {
 }
 
 impl Engine {
+    pub fn has_databases(self) -> bool {
+        self != Engine::Sqlite
+    }
+
+    pub fn has_schemas(self) -> bool {
+        self == Engine::Postgres
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Engine::Sqlite => "SQLite",
