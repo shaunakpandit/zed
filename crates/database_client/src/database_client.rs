@@ -35,6 +35,8 @@ actions!(
         Run,
         /// Cancels the running query.
         Cancel,
+        /// Copies the selected result cell.
+        CopyCell,
         /// Picks the connection queries run against.
         SelectConnection,
         /// Picks the database the active connection runs in.

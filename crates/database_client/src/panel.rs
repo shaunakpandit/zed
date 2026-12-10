@@ -25,17 +25,19 @@ use util::ResultExt as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
-    Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    Cancel, CopyCell, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
     csv_export,
-    driver::{Canceller, Column, Outcome, ResultSet, Session, TableSchema, Target},
+    driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
     run_marks::{Mark, Statements},
 };
 
 pub struct DatabasePanel {
     focus_handle: FocusHandle,
+    /// The results grid's, so a copy keybinding reaches it after a cell is clicked.
+    grid_focus: FocusHandle,
     position: DockPosition,
     connections: Vec<Result<Connection, String>>,
     /// The alias queries run against.
@@ -52,7 +54,7 @@ pub struct DatabasePanel {
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
-    /// The result cell last clicked (and copied), as (row, column).
+    /// The result cell last clicked, as (row, column).
     selected: Option<(usize, usize)>,
     /// What the last action on the result did, shown after its summary.
     notice: Option<(SharedString, Color)>,
@@ -126,6 +128,7 @@ impl DatabasePanel {
     ) -> Self {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
+            grid_focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             connections: Vec::new(),
             active: None,
@@ -1070,6 +1073,11 @@ impl DatabasePanel {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
+                                .key_context("DatabaseResults")
+                                .track_focus(&self.grid_focus)
+                                .on_action(
+                                    cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)),
+                                )
                                 .child(self.render_grid(set, window, cx)),
                         )
                         .children(
@@ -1129,8 +1137,7 @@ impl DatabasePanel {
         }
     }
 
-    /// Selects a result cell and copies its text (`NULL` for SQL NULL). A JSON cell also opens
-    /// beside the results; any other cell closes that.
+    /// Selects a result cell. A JSON cell also opens beside the results; any other cell closes that.
     fn select_cell(
         &mut self,
         row: usize,
@@ -1139,20 +1146,37 @@ impl DatabasePanel {
         cx: &mut Context<Self>,
     ) {
         let Some(set) = self.result_set() else { return };
-        let (Some(cell), Some(Column { name, type_name })) = (
+        let (Some(cell), Some(column_info)) = (
             set.rows.get(row).and_then(|cells| cells.get(column)),
             set.columns.get(column),
         ) else {
             return;
         };
-        let name = name.clone();
         let json = cell
             .as_deref()
-            .and_then(|text| formatted_json(type_name, text));
-        let text = cell.as_deref().unwrap_or("NULL").to_string();
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+            .and_then(|text| formatted_json(&column_info.type_name, text));
         self.json = json.map(|json| self.json_editor(json, window, cx));
         self.selected = Some((row, column));
+        self.notice = None;
+        window.focus(&self.grid_focus, cx);
+        cx.notify();
+    }
+
+    /// Copies the selected cell's text (`NULL` for SQL NULL).
+    fn copy_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.selected else {
+            return;
+        };
+        let Some(set) = self.result_set() else { return };
+        let (Some(cell), Some(column)) = (
+            set.rows.get(row).and_then(|cells| cells.get(column)),
+            set.columns.get(column),
+        ) else {
+            return;
+        };
+        let name = column.name.clone();
+        let text = cell.as_deref().unwrap_or("NULL").to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.notice = Some((
             format!("· copied {name} of row {}", row + 1).into(),
             Color::Muted,
