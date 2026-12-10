@@ -9,9 +9,9 @@ use credentials_provider::CredentialsProvider;
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, KeyContext, Pixels, Render, ScrollStrategy, SharedString,
-    Subscription, Task, TaskExt as _, Window, px,
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context,
+    DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, Pixels, Render,
+    ScrollStrategy, SharedString, Subscription, Task, TaskExt as _, WeakEntity, Window, px,
 };
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
@@ -22,16 +22,20 @@ use ui::{
     TableInteractionState, TableResizeBehavior, UncheckedTableRow, prelude::*,
 };
 use util::ResultExt as _;
-use workspace::dock::{DockPosition, Panel, PanelEvent};
+use workspace::{
+    ActivatePaneLeft, ActivatePaneRight, Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+};
 
 use crate::{
     Cancel, ClearSelection, CopyCell, MoveDown, MoveLeft, MoveRight, MoveUp, Run, SelectConnection,
-    SelectDatabase, SelectSchema, ToggleFocus,
+    SelectDatabase, SelectSchema, ToggleConnections, ToggleFocus,
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
     csv_export,
     driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
+    json_viewer::{self, JsonPanel, JsonView},
     run_marks::{Mark, Statements},
 };
 
@@ -59,8 +63,16 @@ pub struct DatabasePanel {
     selected: Option<(usize, usize)>,
     /// What the last action on the result did, shown after its summary.
     notice: Option<(SharedString, Color)>,
-    /// The selected cell's JSON, formatted, beside the results.
-    json: Option<Entity<Editor>>,
+    /// The selected JSON cell, beside the results. With `"jsonViewer": "dock"` it goes to
+    /// `json_panel` instead.
+    json: Option<JsonView>,
+    json_in_dock: bool,
+    json_panel: Entity<JsonPanel>,
+    workspace: WeakEntity<Workspace>,
+    /// The sub-panes' layout: the connection list's visibility and width, and the JSON pane's width.
+    show_connections: bool,
+    connections_width: Pixels,
+    json_width: Pixels,
     languages: Arc<LanguageRegistry>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
@@ -70,7 +82,7 @@ pub struct DatabasePanel {
     lsp_store: Entity<LspStore>,
     /// Where this project's active connection and targets are kept between sessions.
     state_key: Option<String>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 /// What the panel remembers per project (Zed workspace).
@@ -78,6 +90,28 @@ pub struct DatabasePanel {
 struct SavedState {
     active: Option<String>,
     targets: HashMap<String, Target>,
+    #[serde(default)]
+    hide_connections: bool,
+    #[serde(default)]
+    connections_width: Option<f32>,
+    #[serde(default)]
+    json_width: Option<f32>,
+}
+
+const CONNECTIONS_WIDTH: Pixels = px(220.);
+const JSON_WIDTH: Pixels = px(360.);
+
+/// A divider between the panel's sub-panes, dragged to resize the one it belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Divider {
+    Connections,
+    Json,
+}
+
+impl Render for Divider {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 enum Explored {
@@ -125,11 +159,16 @@ impl DatabasePanel {
         lsp_store: Entity<LspStore>,
         languages: Arc<LanguageRegistry>,
         state_key: Option<String>,
+        workspace: WeakEntity<Workspace>,
+        json_panel: Entity<JsonPanel>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let grid_focus = cx.focus_handle();
         let mut this = Self {
-            focus_handle: cx.focus_handle(),
-            grid_focus: cx.focus_handle(),
+            focus_handle: focus_handle.clone(),
+            grid_focus: grid_focus.clone(),
             position: DockPosition::Bottom,
             connections: Vec::new(),
             active: None,
@@ -144,14 +183,25 @@ impl DatabasePanel {
             selected: None,
             notice: None,
             json: None,
+            json_in_dock: json_viewer::in_dock(cx),
+            json_panel,
+            workspace,
+            show_connections: true,
+            connections_width: CONNECTIONS_WIDTH,
+            json_width: JSON_WIDTH,
             languages,
             form: None,
             explorer: HashMap::default(),
             expanded_tables: HashSet::default(),
-            _subscriptions: [
+            _subscriptions: vec![
                 cx.observe_global::<SettingsStore>(|this, cx| {
                     let active = this.active.clone();
                     this.reload_connections(cx);
+                    let json_in_dock = json_viewer::in_dock(cx);
+                    if this.json_in_dock != json_in_dock {
+                        this.clear_json(cx);
+                        this.json_in_dock = json_in_dock;
+                    }
                     // The configuration Zed sends on a settings change carries the passwords, so
                     // only a changed active connection needs a new session.
                     if this.active != active {
@@ -164,6 +214,18 @@ impl DatabasePanel {
                         && *name == ZSQL
                     {
                         this.sync_completion(cx);
+                    }
+                }),
+                // Focusing the panel (ctrl-h/j/k/l, its toggle) lands in the results, ready for h/j/k/l.
+                cx.on_focus(&focus_handle, window, |this, window, cx| {
+                    if this.form.is_none() && this.result_set().is_some() {
+                        window.focus(&this.grid_focus, cx);
+                    }
+                }),
+                cx.on_focus(&grid_focus, window, |this, window, cx| {
+                    if this.selected.is_none() {
+                        let row = this.top_visible_row(cx);
+                        this.select_cell(row, 0, window, cx);
                     }
                 }),
             ],
@@ -188,6 +250,9 @@ impl DatabasePanel {
             .into_iter()
             .map(|(alias, target)| (alias.into(), target))
             .collect();
+        self.show_connections = !saved.hide_connections;
+        self.connections_width = saved.connections_width.map_or(CONNECTIONS_WIDTH, px);
+        self.json_width = saved.json_width.map_or(JSON_WIDTH, px);
         // Settings may not be loaded yet; reload_connections drops it if it no longer exists.
         if let Some(alias) = saved.active {
             self.active = Some(alias.into());
@@ -205,6 +270,9 @@ impl DatabasePanel {
                 .iter()
                 .map(|(alias, target)| (alias.to_string(), target.clone()))
                 .collect(),
+            hide_connections: !self.show_connections,
+            connections_width: Some(self.connections_width.into()),
+            json_width: Some(self.json_width.into()),
         };
         let Some(json) = serde_json::to_string(&state).log_err() else {
             return;
@@ -455,7 +523,7 @@ impl DatabasePanel {
         }
         self.selected = None;
         self.notice = None;
-        self.json = None;
+        self.clear_json(cx);
         let last_of_kind = if redis {
             &self.last_redis
         } else {
@@ -673,13 +741,48 @@ impl DatabasePanel {
 
     fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .id("connections")
-            .w(px(220.))
+            .flex_none()
+            .w(self.connections_width)
             .h_full()
+            .child(
+                h_flex()
+                    .pl_2()
+                    .pr_1()
+                    .py_0p5()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        Label::new("Connections")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        IconButton::new("close-connections", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(ui::Tooltip::for_action_title(
+                                "Hide Connections",
+                                &ToggleConnections,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_connections(cx))),
+                    ),
+            )
+            .child(self.render_connection_list(cx))
+    }
+
+    fn toggle_connections(&mut self, cx: &mut Context<Self>) {
+        self.show_connections = !self.show_connections;
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    fn render_connection_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("connections")
+            .flex_1()
+            .min_h_0()
             .p_1()
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(cx.theme().colors().border_variant)
             .children(
                 self.connections.iter().enumerate().flat_map(
                     |(index, connection)| match connection {
@@ -903,7 +1006,25 @@ impl DatabasePanel {
 
     /// `connection ▸ database ▸ schema`, each opening its picker.
     fn render_target_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let connection = self.active_connection()?;
+        let show_connections = (!self.show_connections).then(|| {
+            IconButton::new("show-connections", IconName::ThreadsSidebarLeftClosed)
+                .icon_size(IconSize::Small)
+                .tooltip(ui::Tooltip::for_action_title(
+                    "Show Connections",
+                    &ToggleConnections,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_connections(cx)))
+        });
+        let Some(connection) = self.active_connection() else {
+            return show_connections.map(|button| {
+                h_flex()
+                    .px_1()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(button)
+                    .into_any_element()
+            });
+        };
         let target = self.target(&connection.alias);
         let part = |id: &'static str, label: String, is_default: bool, action: Box<dyn Action>| {
             Button::new(id, label)
@@ -922,6 +1043,7 @@ impl DatabasePanel {
                 .gap_1()
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant)
+                .children(show_connections)
                 .child(part(
                     "pick-connection",
                     connection.alias.clone(),
@@ -949,7 +1071,8 @@ impl DatabasePanel {
                         target.schema.is_none(),
                         SelectSchema.boxed_clone(),
                     ))
-                }),
+                })
+                .into_any_element(),
         )
     }
 
@@ -1066,9 +1189,19 @@ impl DatabasePanel {
                 )
                 .child(
                     h_flex()
+                        .id("results-and-json")
                         .flex_1()
                         .min_h_0()
                         .items_start()
+                        .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Divider>, _, cx| {
+                            if *event.drag(cx) == Divider::Json {
+                                let bounds = event.bounds;
+                                this.json_width = (bounds.right() - event.event.position.x)
+                                    .clamp(px(160.), (bounds.size.width - px(160.)).max(px(160.)));
+                                cx.notify();
+                            }
+                        }))
+                        .on_drop(cx.listener(|this, _: &Divider, _, cx| this.save_state(cx)))
                         .child(
                             div()
                                 .flex_1()
@@ -1088,9 +1221,16 @@ impl DatabasePanel {
                                 )
                                 .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
                                     this.selected = None;
-                                    this.json = None;
-                                    cx.notify();
+                                    this.clear_json(cx);
                                 }))
+                                .on_action(cx.listener(
+                                    |this, _: &ActivatePaneRight, window, cx| match &this.json {
+                                        Some(view) => {
+                                            window.focus(&view.editor.focus_handle(cx), cx)
+                                        }
+                                        None => cx.propagate(),
+                                    },
+                                ))
                                 .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
                                     this.step(-1, 0, window, cx)
                                 }))
@@ -1105,11 +1245,31 @@ impl DatabasePanel {
                                 }))
                                 .child(self.render_grid(set, window, cx)),
                         )
-                        .children(
-                            self.json
-                                .as_ref()
-                                .map(|editor| self.render_json(editor, cx)),
-                        ),
+                        .when_some(self.json.as_ref(), |results, view| {
+                            let this = cx.entity().downgrade();
+                            results.child(self.render_divider(Divider::Json, cx)).child(
+                                div()
+                                    .flex_none()
+                                    .w(self.json_width)
+                                    .h_full()
+                                    .on_action(cx.listener(
+                                        |this, _: &ActivatePaneLeft, window, cx| {
+                                            window.focus(&this.grid_focus, cx)
+                                        },
+                                    ))
+                                    .child(json_viewer::render(
+                                        view,
+                                        move |window, cx| {
+                                            this.update(cx, |this, cx| {
+                                                this.clear_json(cx);
+                                                window.focus(&this.grid_focus, cx);
+                                            })
+                                            .ok();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                        }),
                 )
                 .into_any_element(),
         }
@@ -1177,10 +1337,15 @@ impl DatabasePanel {
         ) else {
             return;
         };
+        let title: SharedString = format!("{} · row {}", column_info.name, row + 1).into();
         let json = cell
             .as_deref()
             .and_then(|text| formatted_json(&column_info.type_name, text));
-        self.json = json.map(|json| self.json_editor(json, window, cx));
+        let view = json.map(|json| JsonView {
+            title,
+            editor: self.json_editor(json, window, cx),
+        });
+        self.set_json(view, window, cx);
         self.selected = Some((row, column));
         self.notice = None;
         window.focus(&self.grid_focus, cx);
@@ -1224,12 +1389,7 @@ impl DatabasePanel {
                 }
             }
             None => {
-                let row_height = vertical
-                    .0
-                    .borrow()
-                    .last_item_size
-                    .map(|size| size.contents.height / rows as f32);
-                if let Some(row_height) = row_height {
+                if let Some(row_height) = self.row_height(cx) {
                     // The list clamps the bottom itself.
                     let table = self.table.read(cx);
                     let offset = table.scroll_offset();
@@ -1347,42 +1507,78 @@ impl DatabasePanel {
         editor
     }
 
-    fn render_json(&self, editor: &Entity<Editor>, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .selected
-            .zip(self.result_set())
-            .and_then(|((row, column), set)| {
-                Some(format!(
-                    "{} · row {}",
-                    set.columns.get(column)?.name,
-                    row + 1
-                ))
+    /// Shows a JSON cell beside the results or in the JSON dock panel, or hides it with `None`.
+    fn set_json(&mut self, view: Option<JsonView>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = view else {
+            self.clear_json(cx);
+            return;
+        };
+        if !self.json_in_dock {
+            self.json = Some(view);
+            cx.notify();
+            return;
+        }
+        self.json_panel
+            .update(cx, |panel, cx| panel.set_view(Some(view), cx));
+        {
+            // Deferred: opening a dock updates its panels, and this panel may share one.
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.open_panel::<JsonPanel>(window, cx)
+                    })
+                    .ok();
+            });
+        }
+    }
+
+    fn clear_json(&mut self, cx: &mut Context<Self>) {
+        self.json = None;
+        self.json_panel
+            .update(cx, |panel, cx| panel.set_view(None, cx));
+        cx.notify();
+    }
+
+    fn row_height(&self, cx: &App) -> Option<Pixels> {
+        let rows = self.result_set()?.rows.len().max(1);
+        let size = self
+            .table
+            .read(cx)
+            .scroll_handle
+            .0
+            .borrow()
+            .last_item_size?;
+        Some(size.contents.height / rows as f32)
+    }
+
+    fn top_visible_row(&self, cx: &App) -> usize {
+        let Some(row_height) = self.row_height(cx).filter(|height| *height > px(0.)) else {
+            return 0;
+        };
+        let offset = -self.table.read(cx).scroll_offset().y;
+        (offset / row_height).ceil() as usize
+    }
+
+    fn render_divider(&self, divider: Divider, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(match divider {
+                Divider::Connections => "connections-divider",
+                Divider::Json => "json-divider",
             })
-            .unwrap_or_default();
-        v_flex()
-            .w(relative(0.4))
+            .flex_none()
+            .w(px(5.))
             .h_full()
-            .border_l_1()
-            .border_color(cx.theme().colors().border_variant)
+            .cursor_col_resize()
+            .flex()
+            .justify_center()
             .child(
-                h_flex()
-                    .px_2()
-                    .py_0p5()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(Label::new(title).size(LabelSize::Small))
-                    .child(
-                        IconButton::new("close-json", IconName::Close)
-                            .icon_size(IconSize::Small)
-                            .tooltip(ui::Tooltip::text("Close"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.json = None;
-                                cx.notify();
-                            })),
-                    ),
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(cx.theme().colors().border_variant),
             )
-            .child(div().flex_1().min_h_0().child(editor.clone()))
+            .on_drag(divider, |divider, _, _, cx| cx.new(|_| *divider))
     }
 
     fn render_rows(
@@ -1586,31 +1782,38 @@ impl Render for DatabasePanel {
                         )),
                 )
                 .into_any_element()
-        } else if let Some(form) = &self.form {
-            h_flex()
-                .size_full()
-                .items_start()
-                .child(self.render_connections(cx))
-                .child(div().flex_1().min_w_0().h_full().child(form.clone()))
-                .into_any_element()
         } else {
+            let main = match &self.form {
+                Some(form) => form.clone().into_any_element(),
+                None => v_flex()
+                    .size_full()
+                    .children(self.render_target_bar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_results(window, cx)),
+                    )
+                    .into_any_element(),
+            };
             h_flex()
+                .id("connections-and-main")
                 .size_full()
                 .items_start()
-                .child(self.render_connections(cx))
-                .child(
-                    div().flex_1().min_w_0().h_full().child(
-                        v_flex()
-                            .size_full()
-                            .children(self.render_target_bar(cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(self.render_results(window, cx)),
-                            ),
-                    ),
-                )
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Divider>, _, cx| {
+                    if *event.drag(cx) == Divider::Connections {
+                        let bounds = event.bounds;
+                        this.connections_width = (event.event.position.x - bounds.left())
+                            .clamp(px(120.), (bounds.size.width * 0.6).max(px(120.)));
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|this, _: &Divider, _, cx| this.save_state(cx)))
+                .when(self.show_connections, |body| {
+                    body.child(self.render_connections(cx))
+                        .child(self.render_divider(Divider::Connections, cx))
+                })
+                .child(div().flex_1().min_w_0().h_full().child(main))
                 .into_any_element()
         };
         v_flex()
@@ -1618,6 +1821,9 @@ impl Render for DatabasePanel {
             .key_context("DatabasePanel")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
+            )
             .size_full()
             .child(body)
     }

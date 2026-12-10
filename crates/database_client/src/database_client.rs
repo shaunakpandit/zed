@@ -6,6 +6,7 @@ mod connections;
 mod csv_export;
 mod driver;
 mod dsn;
+mod json_viewer;
 mod list_picker;
 mod panel;
 mod redis_commands;
@@ -47,6 +48,10 @@ actions!(
         MoveUp,
         /// Moves the selected result cell right, or scrolls the results a column right.
         MoveRight,
+        /// Shows or hides the Database panel's connection list.
+        ToggleConnections,
+        /// Opens the JSON viewer dock panel (with `"jsonViewer": "dock"`), or moves focus to it.
+        ToggleJsonPanel,
         /// Picks the connection queries run against.
         SelectConnection,
         /// Picks the database the active connection runs in.
@@ -64,6 +69,9 @@ pub fn init(languages: Arc<LanguageRegistry>, cx: &mut App) {
         workspace
             .register_action(|workspace, _: &ToggleFocus, window, cx| {
                 workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
+            })
+            .register_action(|workspace, _: &ToggleJsonPanel, window, cx| {
+                workspace.toggle_panel_focus::<json_viewer::JsonPanel>(window, cx);
             })
             .register_action(run)
             .register_action(|workspace, _: &Cancel, _, cx| {
@@ -83,9 +91,22 @@ pub fn init(languages: Arc<LanguageRegistry>, cx: &mut App) {
         let state_key = workspace
             .database_id()
             .map(|id| format!("DatabasePanel-{}", i64::from(id)));
-        let panel = cx.new(|cx| DatabasePanel::new(lsp_store, languages, state_key, cx));
+        let json_panel = cx.new(|cx| json_viewer::JsonPanel::new(window, cx));
+        let workspace_handle = cx.weak_entity();
+        let panel = cx.new(|cx| {
+            DatabasePanel::new(
+                lsp_store,
+                languages,
+                state_key,
+                workspace_handle,
+                json_panel.clone(),
+                window,
+                cx,
+            )
+        });
         let status = cx.new(|cx| status::QueryStatus::new(panel.clone(), cx));
         workspace.add_panel(panel, window, cx);
+        workspace.add_panel(json_panel, window, cx);
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_right_item(status, window, cx)
         });
