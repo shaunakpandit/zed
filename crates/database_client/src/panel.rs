@@ -23,7 +23,7 @@ use util::ResultExt as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
-    Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    Cancel, CopyCell, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
@@ -33,6 +33,8 @@ use crate::{
 
 pub struct DatabasePanel {
     focus_handle: FocusHandle,
+    /// The results grid's, so a copy keybinding reaches it after a cell is clicked.
+    grid_focus: FocusHandle,
     position: DockPosition,
     connections: Vec<Result<Connection, String>>,
     /// The alias queries run against.
@@ -49,7 +51,7 @@ pub struct DatabasePanel {
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
-    /// The result cell last clicked (and copied), as (row, column).
+    /// The result cell last clicked, as (row, column).
     selected: Option<(usize, usize)>,
     /// What the last action on the result did, shown after its summary.
     notice: Option<(SharedString, Color)>,
@@ -119,6 +121,7 @@ impl DatabasePanel {
     ) -> Self {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
+            grid_focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             connections: Vec::new(),
             active: None,
@@ -1040,6 +1043,9 @@ impl DatabasePanel {
                     div()
                         .flex_1()
                         .min_h_0()
+                        .key_context("DatabaseResults")
+                        .track_focus(&self.grid_focus)
+                        .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)))
                         .child(self.render_grid(set, window, cx)),
                 )
                 .into_any_element(),
@@ -1093,8 +1099,24 @@ impl DatabasePanel {
         }
     }
 
-    /// Selects a result cell and copies its text (`NULL` for SQL NULL).
-    fn select_cell(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+    fn select_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some((row, column));
+        self.notice = None;
+        window.focus(&self.grid_focus, cx);
+        cx.notify();
+    }
+
+    /// Copies the selected cell's text (`NULL` for SQL NULL).
+    fn copy_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.selected else {
+            return;
+        };
         let Some(set) = self.result_set() else { return };
         let (Some(cell), Some(name)) = (
             set.rows.get(row).and_then(|cells| cells.get(column)),
@@ -1104,7 +1126,6 @@ impl DatabasePanel {
         };
         let text = cell.as_deref().unwrap_or("NULL").to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.selected = Some((row, column));
         self.notice = Some((
             format!("· copied {name} of row {}", row + 1).into(),
             Color::Muted,
@@ -1143,9 +1164,9 @@ impl DatabasePanel {
                         .when(selected, |cell| {
                             cell.bg(cx.theme().colors().element_selected)
                         })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_cell(index, column, cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_cell(index, column, window, cx)
+                        }))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
