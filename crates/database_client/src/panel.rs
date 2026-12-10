@@ -10,8 +10,8 @@ use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
     AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task,
-    TaskExt as _, Window, px,
+    EventEmitter, FocusHandle, Focusable, KeyContext, Pixels, Render, ScrollStrategy, SharedString,
+    Subscription, Task, TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
@@ -25,7 +25,8 @@ use util::ResultExt as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
-    Cancel, CopyCell, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    Cancel, ClearSelection, CopyCell, MoveDown, MoveLeft, MoveRight, MoveUp, Run, SelectConnection,
+    SelectDatabase, SelectSchema, ToggleFocus,
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
@@ -1058,11 +1059,34 @@ impl DatabasePanel {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .key_context("DatabaseResults")
+                                .key_context({
+                                    let mut context = KeyContext::default();
+                                    context.add("DatabaseResults");
+                                    if self.selected.is_some() {
+                                        context.add("selecting");
+                                    }
+                                    context
+                                })
                                 .track_focus(&self.grid_focus)
                                 .on_action(
                                     cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)),
                                 )
+                                .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                                    this.selected = None;
+                                    cx.notify();
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
+                                    this.step(-1, 0, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                    this.step(0, 1, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                    this.step(0, -1, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                                    this.step(1, 0, window, cx)
+                                }))
                                 .child(self.render_grid(set, window, cx)),
                         )
                         .children(
@@ -1144,6 +1168,78 @@ impl DatabasePanel {
         self.selected = Some((row, column));
         self.notice = None;
         window.focus(&self.grid_focus, cx);
+        cx.notify();
+    }
+
+    /// Moves the selection by (columns, rows) and scrolls it into view; with no selection,
+    /// scrolls the results by a column or a row.
+    fn step(&mut self, dx: isize, dy: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.result_set() else { return };
+        let (rows, columns) = (set.rows.len(), set.columns.len());
+        if rows == 0 || columns == 0 {
+            return;
+        }
+        // Data column c spans edges[c]..edges[c + 1] of the strip right of the pinned row numbers.
+        let edges: Vec<Pixels> = {
+            let widths = self.column_widths.read(cx);
+            let rem = window.rem_size();
+            let pinned = widths.pinned_width(1, rem);
+            (1..=columns + 1)
+                .map(|t| widths.pinned_width(t, rem) - pinned)
+                .collect()
+        };
+        let table = self.table.read(cx);
+        let vertical = table.scroll_handle.clone();
+        let horizontal = table.horizontal_scroll_handle.clone();
+        let left = -horizontal.offset().x;
+        let view = horizontal.bounds().size.width;
+        let scroll_x = match self.selected {
+            Some((row, column)) => {
+                let row = row.saturating_add_signed(dy).min(rows - 1);
+                let column = column.saturating_add_signed(dx).min(columns - 1);
+                vertical.scroll_to_item(row, ScrollStrategy::Nearest);
+                self.select_cell(row, column, window, cx);
+                if edges[column] < left {
+                    edges[column]
+                } else if edges[column + 1] > left + view {
+                    (edges[column + 1] - view).min(edges[column])
+                } else {
+                    left
+                }
+            }
+            None => {
+                let row_height = vertical
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .map(|size| size.contents.height / rows as f32);
+                if let Some(row_height) = row_height {
+                    // The list clamps the bottom itself.
+                    let table = self.table.read(cx);
+                    let offset = table.scroll_offset();
+                    let y = (offset.y - row_height * dy as f32).min(px(0.));
+                    table.set_scroll_offset(gpui::point(offset.x, y));
+                }
+                match dx {
+                    1 => edges[..columns]
+                        .iter()
+                        .copied()
+                        .find(|edge| *edge > left + px(0.5))
+                        .unwrap_or(left),
+                    -1 => edges[..columns]
+                        .iter()
+                        .copied()
+                        .rfind(|edge| *edge < left - px(0.5))
+                        .unwrap_or(px(0.)),
+                    _ => left,
+                }
+            }
+        };
+        let max = horizontal.max_offset().x;
+        horizontal.set_offset(gpui::point(
+            -scroll_x.clamp(px(0.), max),
+            horizontal.offset().y,
+        ));
         cx.notify();
     }
 
