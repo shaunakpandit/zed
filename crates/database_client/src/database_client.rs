@@ -36,6 +36,16 @@ actions!(
         Cancel,
         /// Copies the selected result cell.
         CopyCell,
+        /// Clears the result cell selection, so h/j/k/l scroll the results again.
+        ClearSelection,
+        /// Moves the selected result cell left, or scrolls the results a column left.
+        MoveLeft,
+        /// Moves the selected result cell down, or scrolls the results a row down.
+        MoveDown,
+        /// Moves the selected result cell up, or scrolls the results a row up.
+        MoveUp,
+        /// Moves the selected result cell right, or scrolls the results a column right.
+        MoveRight,
         /// Picks the connection queries run against.
         SelectConnection,
         /// Picks the database the active connection runs in.
