@@ -4625,6 +4625,7 @@ name = "database_client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "credentials_provider",
  "db",
  "editor",
@@ -4633,6 +4634,7 @@ dependencies = [
  "fuzzy",
  "gpui",
  "gpui_tokio",
+ "language",
  "libsqlite3-sys",
  "lsp",
  "parking_lot",

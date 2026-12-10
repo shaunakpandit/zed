@@ -8,6 +8,7 @@ mod dsn;
 mod list_picker;
 mod panel;
 mod redis_commands;
+mod run_marks;
 mod statement;
 mod status;
 
@@ -33,6 +34,18 @@ actions!(
         Run,
         /// Cancels the running query.
         Cancel,
+        /// Copies the selected result cell.
+        CopyCell,
+        /// Clears the result cell selection, so h/j/k/l scroll the results again.
+        ClearSelection,
+        /// Moves the selected result cell left, or scrolls the results a column left.
+        MoveLeft,
+        /// Moves the selected result cell down, or scrolls the results a row down.
+        MoveDown,
+        /// Moves the selected result cell up, or scrolls the results a row up.
+        MoveUp,
+        /// Moves the selected result cell right, or scrolls the results a column right.
+        MoveRight,
         /// Picks the connection queries run against.
         SelectConnection,
         /// Picks the database the active connection runs in.
@@ -87,7 +100,7 @@ fn run(
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         return;
     };
-    let (sql, redis) = editor.update(cx, |editor, cx| {
+    let (sql, redis, starts) = editor.update(cx, |editor, cx| {
         let redis = editor
             .buffer()
             .read(cx)
@@ -109,7 +122,15 @@ fn run(
         } else {
             selection.start.0..selection.end.0
         };
-        (text[range].to_string(), redis)
+        let starts = statement::starts(&text, range.clone())
+            .into_iter()
+            .map(|start| {
+                snapshot
+                    .buffer_snapshot()
+                    .anchor_after(MultiBufferOffset(start))
+            })
+            .collect();
+        (text[range].to_string(), redis, starts)
     });
     if sql.trim().is_empty() {
         return;
@@ -119,7 +140,11 @@ fn run(
     };
     // Show the results without taking focus from the editor.
     workspace.open_panel::<DatabasePanel>(window, cx);
-    panel.update(cx, |panel, cx| panel.run(sql, redis, cx));
+    let statements = run_marks::Statements {
+        editor: editor.downgrade(),
+        starts,
+    };
+    panel.update(cx, |panel, cx| panel.run(sql, redis, Some(statements), cx));
 }
 
 fn select_connection(

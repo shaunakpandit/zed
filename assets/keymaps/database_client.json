@@ -11,5 +11,22 @@
     "bindings": {
       "escape": "database_client::Cancel"
     }
+  },
+  {
+    "context": "DatabaseResults",
+    "bindings": {
+      "secondary-c": "database_client::CopyCell",
+      "y": "database_client::CopyCell",
+      "h": "database_client::MoveLeft",
+      "j": "database_client::MoveDown",
+      "k": "database_client::MoveUp",
+      "l": "database_client::MoveRight"
+    }
+  },
+  {
+    "context": "DatabaseResults && selecting",
+    "bindings": {
+      "escape": "database_client::ClearSelection"
+    }
   }
 ]

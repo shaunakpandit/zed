@@ -5640,6 +5640,10 @@ impl EditorElement {
             breakpoint.paint(window, cx);
         }
 
+        for icon in layout.addon_icons.iter_mut() {
+            icon.paint(window, cx);
+        }
+
         for test_indicator in layout.test_indicators.iter_mut() {
             test_indicator.paint(window, cx);
         }
@@ -9743,6 +9747,38 @@ impl Element for EditorElement {
                         Vec::new()
                     };
 
+                    let mut addon_icon_rows = HashSet::default();
+                    let addon_icons = if self.split_side == Some(SplitSide::Left) {
+                        Vec::new()
+                    } else {
+                        self.editor.update(cx, |editor, cx| {
+                            let icons = editor
+                                .addons
+                                .values()
+                                .flat_map(|addon| addon.gutter_icons())
+                                .collect_vec();
+                            icons
+                                .into_iter()
+                                .filter_map(|(anchor, render)| {
+                                    let row = anchor.to_display_point(&snapshot).row();
+                                    if run_indicator_rows.contains(&row)
+                                        || breakpoint_rows.contains_key(&row)
+                                        || bookmark_rows.contains(&row)
+                                        || !addon_icon_rows.insert(row)
+                                    {
+                                        return None;
+                                    }
+                                    gutter.layout_item_skipping_folds(
+                                        row,
+                                        |cx, window| render(window, cx),
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .collect_vec()
+                        })
+                    };
+
                     let gutter_hover_button = self
                         .editor
                         .read(cx)
@@ -9755,6 +9791,7 @@ impl Element for EditorElement {
                         && !breakpoint_rows.contains_key(&row)
                         && !run_indicator_rows.contains(&row)
                         && !bookmark_rows.contains(&row)
+                        && !addon_icon_rows.contains(&row)
                         && (show_bookmarks || show_breakpoints)
                     {
                         let position = snapshot
@@ -10061,6 +10098,7 @@ impl Element for EditorElement {
                         test_indicators,
                         bookmarks,
                         breakpoints,
+                        addon_icons,
                         diff_review_button,
                         crease_toggles,
                         crease_trailers,
@@ -10270,6 +10308,7 @@ pub struct EditorLayout {
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
+    addon_icons: Vec<AnyElement>,
     diff_review_button: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,
