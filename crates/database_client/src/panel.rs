@@ -1159,10 +1159,13 @@ impl DatabasePanel {
                         .w_full()
                         .px_0p5()
                         .rounded_xs()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .cursor_pointer()
                         .hover(|style| style.bg(cx.theme().colors().element_hover))
                         .when(selected, |cell| {
                             cell.bg(cx.theme().colors().element_selected)
+                                .border_color(cx.theme().colors().border_focused)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_cell(index, column, window, cx)
