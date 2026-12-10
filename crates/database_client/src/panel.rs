@@ -7,12 +7,14 @@ use std::{
 
 use credentials_provider::CredentialsProvider;
 use db::kvp::KeyValueStore;
+use editor::Editor;
 use gpui::{
     AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, KeyContext, Pixels, Render, ScrollStrategy, SharedString,
     Subscription, Task, TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
+use language::LanguageRegistry;
 use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
 use settings::{Settings, SettingsStore};
 use ui::{
@@ -28,6 +30,7 @@ use crate::{
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
+    csv_export,
     driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
     run_marks::{Mark, Statements},
 };
@@ -56,6 +59,9 @@ pub struct DatabasePanel {
     selected: Option<(usize, usize)>,
     /// What the last action on the result did, shown after its summary.
     notice: Option<(SharedString, Color)>,
+    /// The selected cell's JSON, formatted, beside the results.
+    json: Option<Entity<Editor>>,
+    languages: Arc<LanguageRegistry>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
     /// The schema explorer's tables for each expanded connection.
@@ -117,6 +123,7 @@ pub(crate) enum RunState {
 impl DatabasePanel {
     pub fn new(
         lsp_store: Entity<LspStore>,
+        languages: Arc<LanguageRegistry>,
         state_key: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -136,6 +143,8 @@ impl DatabasePanel {
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
             selected: None,
             notice: None,
+            json: None,
+            languages,
             form: None,
             explorer: HashMap::default(),
             expanded_tables: HashSet::default(),
@@ -446,6 +455,7 @@ impl DatabasePanel {
         }
         self.selected = None;
         self.notice = None;
+        self.json = None;
         let last_of_kind = if redis {
             &self.last_redis
         } else {
@@ -1024,10 +1034,10 @@ impl DatabasePanel {
             RunState::Finished {
                 elapsed,
                 result: Ok(Outcome::Rows(set)),
-            } => {
-                v_flex()
-                    .size_full()
-                    .child(summary(
+            } => v_flex()
+                .size_full()
+                .child(
+                    summary(
                         format!(
                             "{} {}{} · {}",
                             set.rows.len(),
@@ -1040,41 +1050,68 @@ impl DatabasePanel {
                             duration(*elapsed)
                         ),
                         Color::Muted,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .key_context({
-                                let mut context = KeyContext::default();
-                                context.add("DatabaseResults");
-                                if self.selected.is_some() {
-                                    context.add("selecting");
-                                }
-                                context
-                            })
-                            .track_focus(&self.grid_focus)
-                            .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)))
-                            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
-                                this.selected = None;
-                                cx.notify();
-                            }))
-                            .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
-                                this.step(-1, 0, window, cx)
-                            }))
-                            .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                                this.step(0, 1, window, cx)
-                            }))
-                            .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                                this.step(0, -1, window, cx)
-                            }))
-                            .on_action(cx.listener(|this, _: &MoveRight, window, cx| {
-                                this.step(1, 0, window, cx)
-                            }))
-                            .child(self.render_grid(set, window, cx)),
                     )
-                    .into_any_element()
-            }
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("export-csv", "Export CSV")
+                            .start_icon(Icon::new(IconName::Download).size(IconSize::Small))
+                            .label_size(LabelSize::Small)
+                            .tooltip(ui::Tooltip::text(if set.truncated {
+                                "Save the rows shown (the first 10,000) as CSV"
+                            } else {
+                                "Save the rows as CSV, with a header row"
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .key_context({
+                                    let mut context = KeyContext::default();
+                                    context.add("DatabaseResults");
+                                    if self.selected.is_some() {
+                                        context.add("selecting");
+                                    }
+                                    context
+                                })
+                                .track_focus(&self.grid_focus)
+                                .on_action(
+                                    cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)),
+                                )
+                                .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                                    this.selected = None;
+                                    this.json = None;
+                                    cx.notify();
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
+                                    this.step(-1, 0, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                    this.step(0, 1, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                    this.step(0, -1, window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                                    this.step(1, 0, window, cx)
+                                }))
+                                .child(self.render_grid(set, window, cx)),
+                        )
+                        .children(
+                            self.json
+                                .as_ref()
+                                .map(|editor| self.render_json(editor, cx)),
+                        ),
+                )
+                .into_any_element(),
         }
     }
 
@@ -1125,6 +1162,7 @@ impl DatabasePanel {
         }
     }
 
+    /// Selects a result cell. A JSON cell also opens beside the results; any other cell closes that.
     fn select_cell(
         &mut self,
         row: usize,
@@ -1132,6 +1170,17 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(set) = self.result_set() else { return };
+        let (Some(cell), Some(column_info)) = (
+            set.rows.get(row).and_then(|cells| cells.get(column)),
+            set.columns.get(column),
+        ) else {
+            return;
+        };
+        let json = cell
+            .as_deref()
+            .and_then(|text| formatted_json(&column_info.type_name, text));
+        self.json = json.map(|json| self.json_editor(json, window, cx));
         self.selected = Some((row, column));
         self.notice = None;
         window.focus(&self.grid_focus, cx);
@@ -1216,12 +1265,13 @@ impl DatabasePanel {
             return;
         };
         let Some(set) = self.result_set() else { return };
-        let (Some(cell), Some(name)) = (
+        let (Some(cell), Some(column)) = (
             set.rows.get(row).and_then(|cells| cells.get(column)),
-            set.columns.get(column).map(|column| column.name.clone()),
+            set.columns.get(column),
         ) else {
             return;
         };
+        let name = column.name.clone();
         let text = cell.as_deref().unwrap_or("NULL").to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.notice = Some((
@@ -1229,6 +1279,110 @@ impl DatabasePanel {
             Color::Muted,
         ));
         cx.notify();
+    }
+
+    /// Asks where to save the result as CSV, defaulting to Downloads, and saves it there.
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        let Some(set) = self.result_set() else { return };
+        let csv = csv_export::to_csv(set);
+        let home = std::env::home_dir().unwrap_or_default();
+        let downloads = home.join("Downloads");
+        let directory = if downloads.is_dir() { downloads } else { home };
+        let path = cx.prompt_for_new_path(&directory, Some("results.csv"));
+        cx.spawn(async move |this, cx| {
+            let saved = async {
+                let Some(path) = path.await?? else {
+                    return anyhow::Ok(None);
+                };
+                cx.background_spawn({
+                    let path = path.clone();
+                    async move { std::fs::write(path, csv) }
+                })
+                .await?;
+                Ok(Some(path))
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.notice = match saved {
+                    Ok(None) => return,
+                    Ok(Some(path)) => {
+                        Some((format!("· saved {}", path.display()).into(), Color::Muted))
+                    }
+                    Err(error) => Some((
+                        format!("· couldn't save the CSV: {error:#}").into(),
+                        Color::Error,
+                    )),
+                };
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn json_editor(
+        &self,
+        json: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Editor> {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::multi_line(window, cx);
+            editor.set_text(json, window, cx);
+            editor.set_read_only(true);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_runnables(false, cx);
+            editor.set_show_code_actions(false, cx);
+            editor
+        });
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton();
+        let language = self.languages.language_for_name("JSON");
+        cx.spawn(async move |_, cx| {
+            let language = language.await?;
+            if let Some(buffer) = buffer {
+                buffer.update(cx, |buffer, cx| buffer.set_language(Some(language), cx));
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+        editor
+    }
+
+    fn render_json(&self, editor: &Entity<Editor>, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self
+            .selected
+            .zip(self.result_set())
+            .and_then(|((row, column), set)| {
+                Some(format!(
+                    "{} · row {}",
+                    set.columns.get(column)?.name,
+                    row + 1
+                ))
+            })
+            .unwrap_or_default();
+        v_flex()
+            .w(relative(0.4))
+            .h_full()
+            .border_l_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_0p5()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(Label::new(title).size(LabelSize::Small))
+                    .child(
+                        IconButton::new("close-json", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(ui::Tooltip::text("Close"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.json = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(editor.clone()))
     }
 
     fn render_rows(
@@ -1304,6 +1458,23 @@ fn pick_connection<'a>(
     named(active)
         .or_else(|| named(last_of_kind))
         .or_else(|| connections.clone().find(fits))
+}
+
+/// A JSON column's value, or any object or array, formatted for reading.
+fn formatted_json(type_name: &str, text: &str) -> Option<String> {
+    let json_type = type_name.to_ascii_lowercase().contains("json");
+    let trimmed = text.trim_start();
+    if !json_type && !trimmed.starts_with(['{', '[']) {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) if json_type || value.is_object() || value.is_array() => {
+            serde_json::to_string_pretty(&value).ok()
+        }
+        Ok(_) => None,
+        // A JSON column holding invalid JSON still opens, as it is.
+        Err(_) => json_type.then(|| text.to_string()),
+    }
 }
 
 /// Whether a statement may have added, changed or removed tables, so the explorer reloads.
@@ -1519,6 +1690,18 @@ pub(crate) fn spinner() -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_cells_are_columns_of_a_json_type_or_objects_and_arrays() {
+        assert_eq!(
+            formatted_json("JSONB", r#"{"a":[1,2]}"#).as_deref(),
+            Some("{\n  \"a\": [\n    1,\n    2\n  ]\n}")
+        );
+        assert_eq!(formatted_json("json", "3").as_deref(), Some("3"));
+        assert!(formatted_json("TEXT", r#"[{"b":1}]"#).is_some());
+        assert_eq!(formatted_json("TEXT", "{not json"), None);
+        assert_eq!(formatted_json("TEXT", "42"), None);
+    }
 
     #[test]
     fn a_file_of_the_other_kind_does_not_move_the_next_run() {
