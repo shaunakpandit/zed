@@ -1088,6 +1088,7 @@ impl DatabasePanel {
                                 )
                                 .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
                                     this.selected = None;
+                                    this.json = None;
                                     cx.notify();
                                 }))
                                 .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
