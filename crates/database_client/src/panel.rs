@@ -8,9 +8,9 @@ use std::{
 use credentials_provider::CredentialsProvider;
 use db::kvp::KeyValueStore;
 use gpui::{
-    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, Pixels, Render, SharedString, Subscription, Task, TaskExt as _, Window,
-    px,
+    AbsoluteLength, Action, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyContext, Pixels, Render, ScrollStrategy, SharedString,
+    Subscription, Task, TaskExt as _, Window, px,
 };
 use gpui_tokio::Tokio;
 use project::{LspStore, LspStoreEvent, project_settings::ProjectSettings};
@@ -23,7 +23,8 @@ use util::ResultExt as _;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::{
-    Cancel, Run, SelectConnection, SelectDatabase, SelectSchema, ToggleFocus,
+    Cancel, ClearSelection, CopyCell, MoveDown, MoveLeft, MoveRight, MoveUp, Run, SelectConnection,
+    SelectDatabase, SelectSchema, ToggleFocus,
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
@@ -33,6 +34,8 @@ use crate::{
 
 pub struct DatabasePanel {
     focus_handle: FocusHandle,
+    /// The results grid's, so a copy keybinding reaches it after a cell is clicked.
+    grid_focus: FocusHandle,
     position: DockPosition,
     connections: Vec<Result<Connection, String>>,
     /// The alias queries run against.
@@ -49,6 +52,10 @@ pub struct DatabasePanel {
     pub(crate) run: Option<QueryRun>,
     table: Entity<TableInteractionState>,
     column_widths: Entity<ResizableColumnsState>,
+    /// The result cell last clicked, as (row, column).
+    selected: Option<(usize, usize)>,
+    /// What the last action on the result did, shown after its summary.
+    notice: Option<(SharedString, Color)>,
     /// The add/edit connection form, shown in place of the results while open.
     form: Option<Entity<ConnectionForm>>,
     /// The schema explorer's tables for each expanded connection.
@@ -115,6 +122,7 @@ impl DatabasePanel {
     ) -> Self {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
+            grid_focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             connections: Vec::new(),
             active: None,
@@ -126,6 +134,8 @@ impl DatabasePanel {
             table: cx.new(|cx| TableInteractionState::new(cx)),
             column_widths: cx
                 .new(|_| ResizableColumnsState::new(0, Vec::<Pixels>::new(), Vec::new())),
+            selected: None,
+            notice: None,
             form: None,
             explorer: HashMap::default(),
             expanded_tables: HashSet::default(),
@@ -434,6 +444,8 @@ impl DatabasePanel {
         if self.is_running() {
             return;
         }
+        self.selected = None;
+        self.notice = None;
         let last_of_kind = if redis {
             &self.last_redis
         } else {
@@ -955,6 +967,11 @@ impl DatabasePanel {
                 .gap_2()
                 .child(Label::new(run.connection.clone()).size(LabelSize::Small))
                 .child(Label::new(text).size(LabelSize::Small).color(color))
+                .children(self.notice.as_ref().map(|(notice, color)| {
+                    Label::new(notice.clone())
+                        .size(LabelSize::Small)
+                        .color(*color)
+                }))
         };
         match &run.state {
             RunState::Running { .. } => v_flex()
@@ -1007,29 +1024,57 @@ impl DatabasePanel {
             RunState::Finished {
                 elapsed,
                 result: Ok(Outcome::Rows(set)),
-            } => v_flex()
-                .size_full()
-                .child(summary(
-                    format!(
-                        "{} {}{} · {}",
-                        set.rows.len(),
-                        if set.rows.len() == 1 { "row" } else { "rows" },
-                        if set.truncated {
-                            " (first rows only)"
-                        } else {
-                            ""
-                        },
-                        duration(*elapsed)
-                    ),
-                    Color::Muted,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.render_grid(set, window, cx)),
-                )
-                .into_any_element(),
+            } => {
+                v_flex()
+                    .size_full()
+                    .child(summary(
+                        format!(
+                            "{} {}{} · {}",
+                            set.rows.len(),
+                            if set.rows.len() == 1 { "row" } else { "rows" },
+                            if set.truncated {
+                                " (first rows only)"
+                            } else {
+                                ""
+                            },
+                            duration(*elapsed)
+                        ),
+                        Color::Muted,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .key_context({
+                                let mut context = KeyContext::default();
+                                context.add("DatabaseResults");
+                                if self.selected.is_some() {
+                                    context.add("selecting");
+                                }
+                                context
+                            })
+                            .track_focus(&self.grid_focus)
+                            .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)))
+                            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                                this.selected = None;
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
+                                this.step(-1, 0, window, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                this.step(0, 1, window, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                this.step(0, -1, window, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                                this.step(1, 0, window, cx)
+                            }))
+                            .child(self.render_grid(set, window, cx)),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
@@ -1061,23 +1106,140 @@ impl DatabasePanel {
             .uniform_list(
                 "query-results",
                 set.rows.len(),
-                cx.processor(|this, range: Range<usize>, _window, _cx| this.render_rows(range)),
+                cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
             )
             .into_any_element()
     }
 
-    fn render_rows(&self, range: Range<usize>) -> Vec<UncheckedTableRow<AnyElement>> {
-        let Some(QueryRun {
-            state:
-                RunState::Finished {
-                    result: Ok(Outcome::Rows(set)),
-                    ..
-                },
-            ..
-        }) = &self.run
-        else {
+    fn result_set(&self) -> Option<&ResultSet> {
+        match &self.run {
+            Some(QueryRun {
+                state:
+                    RunState::Finished {
+                        result: Ok(Outcome::Rows(set)),
+                        ..
+                    },
+                ..
+            }) => Some(set),
+            _ => None,
+        }
+    }
+
+    fn select_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some((row, column));
+        self.notice = None;
+        window.focus(&self.grid_focus, cx);
+        cx.notify();
+    }
+
+    /// Moves the selection by (columns, rows) and scrolls it into view; with no selection,
+    /// scrolls the results by a column or a row.
+    fn step(&mut self, dx: isize, dy: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.result_set() else { return };
+        let (rows, columns) = (set.rows.len(), set.columns.len());
+        if rows == 0 || columns == 0 {
+            return;
+        }
+        // Data column c spans edges[c]..edges[c + 1] of the strip right of the pinned row numbers.
+        let edges: Vec<Pixels> = {
+            let widths = self.column_widths.read(cx);
+            let rem = window.rem_size();
+            let pinned = widths.pinned_width(1, rem);
+            (1..=columns + 1)
+                .map(|t| widths.pinned_width(t, rem) - pinned)
+                .collect()
+        };
+        let table = self.table.read(cx);
+        let vertical = table.scroll_handle.clone();
+        let horizontal = table.horizontal_scroll_handle.clone();
+        let left = -horizontal.offset().x;
+        let view = horizontal.bounds().size.width;
+        let scroll_x = match self.selected {
+            Some((row, column)) => {
+                let row = row.saturating_add_signed(dy).min(rows - 1);
+                let column = column.saturating_add_signed(dx).min(columns - 1);
+                vertical.scroll_to_item(row, ScrollStrategy::Nearest);
+                self.select_cell(row, column, window, cx);
+                if edges[column] < left {
+                    edges[column]
+                } else if edges[column + 1] > left + view {
+                    (edges[column + 1] - view).min(edges[column])
+                } else {
+                    left
+                }
+            }
+            None => {
+                let row_height = vertical
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .map(|size| size.contents.height / rows as f32);
+                if let Some(row_height) = row_height {
+                    // The list clamps the bottom itself.
+                    let table = self.table.read(cx);
+                    let offset = table.scroll_offset();
+                    let y = (offset.y - row_height * dy as f32).min(px(0.));
+                    table.set_scroll_offset(gpui::point(offset.x, y));
+                }
+                match dx {
+                    1 => edges[..columns]
+                        .iter()
+                        .copied()
+                        .find(|edge| *edge > left + px(0.5))
+                        .unwrap_or(left),
+                    -1 => edges[..columns]
+                        .iter()
+                        .copied()
+                        .rfind(|edge| *edge < left - px(0.5))
+                        .unwrap_or(px(0.)),
+                    _ => left,
+                }
+            }
+        };
+        let max = horizontal.max_offset().x;
+        horizontal.set_offset(gpui::point(
+            -scroll_x.clamp(px(0.), max),
+            horizontal.offset().y,
+        ));
+        cx.notify();
+    }
+
+    /// Copies the selected cell's text (`NULL` for SQL NULL).
+    fn copy_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.selected else {
+            return;
+        };
+        let Some(set) = self.result_set() else { return };
+        let (Some(cell), Some(name)) = (
+            set.rows.get(row).and_then(|cells| cells.get(column)),
+            set.columns.get(column).map(|column| column.name.clone()),
+        ) else {
+            return;
+        };
+        let text = cell.as_deref().unwrap_or("NULL").to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.notice = Some((
+            format!("· copied {name} of row {}", row + 1).into(),
+            Color::Muted,
+        ));
+        cx.notify();
+    }
+
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<UncheckedTableRow<AnyElement>> {
+        let Some(set) = self.result_set() else {
             return Vec::new();
         };
+        let columns = set.columns.len();
         range
             .filter_map(|index| {
                 let row = set.rows.get(index)?;
@@ -1088,8 +1250,24 @@ impl DatabasePanel {
                         .color(Color::Muted)
                         .into_any_element(),
                 );
-                cells.extend(row.iter().map(|cell| {
+                cells.extend(row.iter().enumerate().map(|(column, cell)| {
+                    let selected = self.selected == Some((index, column));
                     div()
+                        .id(("cell", index * columns + column))
+                        .w_full()
+                        .px_0p5()
+                        .rounded_xs()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .when(selected, |cell| {
+                            cell.bg(cx.theme().colors().element_selected)
+                                .border_color(cx.theme().colors().border_focused)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_cell(index, column, window, cx)
+                        }))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
