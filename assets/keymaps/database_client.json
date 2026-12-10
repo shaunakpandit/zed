@@ -11,5 +11,12 @@
     "bindings": {
       "escape": "database_client::Cancel"
     }
+  },
+  {
+    "context": "DatabaseResults",
+    "bindings": {
+      "secondary-c": "database_client::CopyCell",
+      "y": "database_client::CopyCell"
+    }
   }
 ]
