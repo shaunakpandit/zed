@@ -3,6 +3,7 @@
 mod completion;
 mod connection_form;
 mod connections;
+mod csv_export;
 mod driver;
 mod dsn;
 mod list_picker;
@@ -78,10 +79,11 @@ pub fn init(languages: Arc<LanguageRegistry>, cx: &mut App) {
                 pick_target(workspace, true, window, cx)
             });
         let lsp_store = workspace.project().read(cx).lsp_store();
+        let languages = workspace.project().read(cx).languages().clone();
         let state_key = workspace
             .database_id()
             .map(|id| format!("DatabasePanel-{}", i64::from(id)));
-        let panel = cx.new(|cx| DatabasePanel::new(lsp_store, state_key, cx));
+        let panel = cx.new(|cx| DatabasePanel::new(lsp_store, languages, state_key, cx));
         let status = cx.new(|cx| status::QueryStatus::new(panel.clone(), cx));
         workspace.add_panel(panel, window, cx);
         workspace.status_bar().update(cx, |status_bar, cx| {
