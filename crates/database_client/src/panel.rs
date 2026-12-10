@@ -30,6 +30,7 @@ use crate::{
     completion::{self, ZSQL},
     connection_form::ConnectionForm,
     connections::{self, Connection, ConnectionFields, Engine},
+    csv_export,
     driver::{Canceller, Outcome, ResultSet, Session, TableSchema, Target},
     run_marks::{Mark, Statements},
 };
@@ -1035,20 +1036,34 @@ impl DatabasePanel {
                 result: Ok(Outcome::Rows(set)),
             } => v_flex()
                 .size_full()
-                .child(summary(
-                    format!(
-                        "{} {}{} · {}",
-                        set.rows.len(),
-                        if set.rows.len() == 1 { "row" } else { "rows" },
-                        if set.truncated {
-                            " (first rows only)"
-                        } else {
-                            ""
-                        },
-                        duration(*elapsed)
+                .child(
+                    summary(
+                        format!(
+                            "{} {}{} · {}",
+                            set.rows.len(),
+                            if set.rows.len() == 1 { "row" } else { "rows" },
+                            if set.truncated {
+                                " (first rows only)"
+                            } else {
+                                ""
+                            },
+                            duration(*elapsed)
+                        ),
+                        Color::Muted,
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("export-csv", "Export CSV")
+                            .start_icon(Icon::new(IconName::Download).size(IconSize::Small))
+                            .label_size(LabelSize::Small)
+                            .tooltip(ui::Tooltip::text(if set.truncated {
+                                "Save the rows shown (the first 10,000) as CSV"
+                            } else {
+                                "Save the rows as CSV, with a header row"
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
                     ),
-                    Color::Muted,
-                ))
+                )
                 .child(
                     h_flex()
                         .flex_1()
@@ -1264,6 +1279,44 @@ impl DatabasePanel {
             Color::Muted,
         ));
         cx.notify();
+    }
+
+    /// Asks where to save the result as CSV, defaulting to Downloads, and saves it there.
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        let Some(set) = self.result_set() else { return };
+        let csv = csv_export::to_csv(set);
+        let home = std::env::home_dir().unwrap_or_default();
+        let downloads = home.join("Downloads");
+        let directory = if downloads.is_dir() { downloads } else { home };
+        let path = cx.prompt_for_new_path(&directory, Some("results.csv"));
+        cx.spawn(async move |this, cx| {
+            let saved = async {
+                let Some(path) = path.await?? else {
+                    return anyhow::Ok(None);
+                };
+                cx.background_spawn({
+                    let path = path.clone();
+                    async move { std::fs::write(path, csv) }
+                })
+                .await?;
+                Ok(Some(path))
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.notice = match saved {
+                    Ok(None) => return,
+                    Ok(Some(path)) => {
+                        Some((format!("· saved {}", path.display()).into(), Color::Muted))
+                    }
+                    Err(error) => Some((
+                        format!("· couldn't save the CSV: {error:#}").into(),
+                        Color::Error,
+                    )),
+                };
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn json_editor(
